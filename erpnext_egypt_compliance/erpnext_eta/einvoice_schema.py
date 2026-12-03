@@ -759,6 +759,9 @@ def _get_item_data(_item_data: Dict):
     )
     unit_value = _get_item_unit_value(_item_data)
     sales_total, net_total = _get_sales_and_net_totals(_item_data)
+    # A credit note's rows are negative; ETA carries positive amounts (document type C), so the line
+    # goes out exactly like the sale's. Compare the discount on positive values (it would never be > 0).
+    sales_total, net_total = abs(sales_total), abs(net_total)
     discount_amt = eta_round(sales_total - net_total)
     shown = (SHOW_DISCOUNT or _item_data.get("is_free_item")) and discount_amt > 0
     line = apply_line_hooks(

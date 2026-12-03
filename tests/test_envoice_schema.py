@@ -718,3 +718,50 @@ def test_hook_changing_a_foreign_unit_value_recomputes_amount_sold(monkeypatch):
            "base_amount": 90.0, "price_list_rate": 2.0, "base_price_list_rate": 100.0}
     value = einvoice_schema._get_item_data(row)["unit_value"]
     assert (value.amountEGP, value.amountSold, value.currencyExchangeRate) == (100.0, 2.0, 50.0)
+
+
+def _credit_note_lines(monkeypatch, rows):
+    """get_invoice_lines of a credit note (is_return, negative quantities), as the document carries them
+    after the fork's _abs_values (ETA credit notes carry positive amounts, document type C)."""
+    inv = {"currency": "EGP", "is_return": 1, "taxes": [_TAX], "selling_price_list": "PL"}
+    _line_env(monkeypatch, inv)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
+    inv["items"] = rows
+    return [einvoice_schema._abs_values(ln.model_dump(exclude_none=True)) for ln in einvoice_schema.get_invoice_lines()]
+
+
+def test_credit_note_ten_percent_line_goes_out_like_the_sale(monkeypatch):
+    # return 5 of an item listed at 100 and sold at 90: ERPNext's row amounts are negative
+    row = {"item_code": "X", "uom": "Nos", "qty": -5.0, "rate": 90.0, "net_rate": 90.0, "net_amount": -450.0,
+           "base_net_amount": -450.0, "base_amount": -450.0, "price_list_rate": 100.0,
+           "base_price_list_rate": 100.0, "item_name": "X"}
+    (line,) = _credit_note_lines(monkeypatch, [row])
+    assert line["quantity"] == 5
+    assert line["unitValue"]["amountEGP"] == 100
+    assert (line["salesTotal"], line["netTotal"]) == (500, 450)
+    assert line["discount"] == [{"rate": 10, "amount": 50}]
+    assert line["taxableItems"][0]["amount"] == 63
+    assert line["total"] == 513
+    assert line["salesTotal"] - line["discount"][0]["amount"] == line["netTotal"]
+
+
+def test_credit_note_free_line_goes_out_like_the_sale(monkeypatch):
+    row = {**_FREE_ROW, "item_code": "X", "qty": -1.0, "item_name": "X"}
+    (line,) = _credit_note_lines(monkeypatch, [row])
+    assert line["unitValue"]["amountEGP"] == 100
+    assert (line["salesTotal"], line["netTotal"]) == (100, 0)
+    assert line["discount"] == [{"rate": 100, "amount": 100}]
+    assert line["taxableItems"][0]["amount"] == 0
+    assert line["total"] == 0
+
+
+def test_credit_note_document_totals_are_the_line_sums(monkeypatch):
+    paid = {"item_code": "X", "uom": "Nos", "qty": -5.0, "rate": 90.0, "net_rate": 90.0, "net_amount": -450.0,
+            "base_net_amount": -450.0, "base_amount": -450.0, "price_list_rate": 100.0,
+            "base_price_list_rate": 100.0, "item_name": "X"}
+    free = {**_FREE_ROW, "item_code": "X", "qty": -1.0, "item_name": "X"}
+    lines = _credit_note_lines(monkeypatch, [paid, free])
+    assert sum(ln["salesTotal"] for ln in lines) == 600
+    assert sum(ln["netTotal"] for ln in lines) == 450
+    assert sum(ln["discount"][0]["amount"] for ln in lines) == 150
+    assert all(ln["salesTotal"] - ln["discount"][0]["amount"] == ln["netTotal"] for ln in lines)
