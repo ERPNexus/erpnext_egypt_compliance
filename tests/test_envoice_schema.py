@@ -205,7 +205,9 @@ def test_discount_object_construction():
 def test_get_net_total_amount(monkeypatch, invoice_data, expected, db_transaction):
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", invoice_data)
 
-    assert get_net_total_amount() == expected
+    # netAmount is the sum of the lines' netTotal; the legacy second value is unchanged
+    lines = [frappe._dict(netTotal=expected[0])]
+    assert get_net_total_amount(lines) == expected
 
 
 @pytest.mark.parametrize(
@@ -580,3 +582,76 @@ def test_document_discount_reaches_the_hook_as_line_net(monkeypatch):
               lambda i, it, line: seen.update(line))
     einvoice_schema._get_item_data(_DOC_DISCOUNT_ROW)
     assert seen["net_total"] == 900.0
+
+
+def _invoice_env(monkeypatch, overrides):
+    """get_invoice_asjson end to end with two rows of 1000 at 14% VAT; only the DB-backed
+    pieces (issuer, receiver, global load) are faked."""
+    inv = frappe._dict(
+        {
+            "currency": "EGP", "name": "INV-1", "posting_date": __import__("datetime").date(2026, 12, 3),
+            "posting_time": __import__("datetime").timedelta(hours=10), "eta_signature": None,
+            "is_return": 0, "grand_total": 1000, "custom_eta_more_details": [], "selling_price_list": "PL",
+            "taxes": [_TAX_XY], "items": [], "apply_discount_on": "Net Total",
+            "net_total": 2000.0, "base_total": 2000.0, "base_grand_total": 2280.0,
+        }
+    )
+    inv.update(overrides)
+    inv["items"] = [
+        {"item_code": code, "uom": "Nos", "qty": 1.0, "rate": 1000.0, "net_rate": 1000.0,
+         "price_list_rate": 1000.0, "base_price_list_rate": 1000.0, "net_amount": 1000.0,
+         "base_net_amount": 1000.0, "base_amount": 1000.0, "item_name": code}
+        for code in ("X", "Y")
+    ]
+    if inv.get("apply_discount_on") == "Net Total" and inv.get("discount_amount"):
+        for row in inv["items"]:  # ERPNext's own distribution of a Net Total discount
+            row["net_amount"] = row["base_net_amount"] = row["net_rate"] = row["rate"] = 900.0
+    _line_env(monkeypatch, inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", True)
+    monkeypatch.setattr(einvoice_schema, "COMPANY_DATA", {"eta_default_activity_code": "4620"})
+    monkeypatch.setattr(einvoice_schema, "set_global_raw_data", lambda docname: None)
+    monkeypatch.setattr(einvoice_schema, "get_issuer", lambda: einvoice_schema.Issuer.model_construct(id="1", name="I"))
+    monkeypatch.setattr(einvoice_schema, "get_receiver", lambda: einvoice_schema.Receiver.model_construct(type="P", name="R"))
+    monkeypatch.setattr(einvoice_schema, "validate_receiver_compliance", lambda r: True)
+    return einvoice_schema.get_invoice_asjson("INV-1", as_dict=True)
+
+
+_TAX_XY = {"eta_tax_type": "T1", "eta_tax_sub_type": "V009",
+           "item_wise_tax_detail": '{"X": [14, 14], "Y": [14, 14]}'}
+
+
+def test_grand_total_discount_is_extra_discount_after_tax(monkeypatch):
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 228.0,
+                                     "base_discount_amount": 228.0})
+    assert [l["netTotal"] for l in doc["invoiceLines"]] == [1000.0, 1000.0]
+    assert doc["taxTotals"] == [{"taxType": "T1", "amount": 280.0}]
+    assert doc["extraDiscountAmount"] == 228.0
+    assert doc["totalAmount"] == 2052.0
+    assert doc["netAmount"] == 2000.0
+
+
+def test_grand_total_discount_falls_back_to_discount_amount_times_rate(monkeypatch):
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 2.0,
+                                     "conversion_rate": 50.0, "base_discount_amount": None})
+    assert doc["extraDiscountAmount"] == 100.0
+
+
+def test_extra_discount_is_rounded(monkeypatch):
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 0.123456789,
+                                     "base_discount_amount": 0.123456789})
+    assert doc["extraDiscountAmount"] == 0.12346
+
+
+def test_net_total_discount_totals_equal_the_sum_of_lines(monkeypatch):
+    doc = _invoice_env(monkeypatch, {"discount_amount": 200.0, "base_discount_amount": 200.0,
+                                     "additional_discount_percentage": 10.0, "net_total": 1800.0})
+    lines = doc["invoiceLines"]
+    assert [l["netTotal"] for l in lines] == [900.0, 900.0]
+    assert doc["extraDiscountAmount"] == 0
+    assert doc["totalSalesAmount"] == sum(l["salesTotal"] for l in lines) == 2000.0
+    assert doc["totalDiscountAmount"] == sum(d["amount"] for l in lines for d in l["discount"]) == 200.0
+    assert doc["netAmount"] == sum(l["netTotal"] for l in lines) == 1800.0
+    assert doc["totalItemsDiscountAmount"] == sum(l["itemsDiscount"] for l in lines) == 0
+    assert doc["taxTotals"] == [{"taxType": "T1", "amount": sum(t["amount"] for l in lines for t in l["taxableItems"])}]
+    assert doc["taxTotals"][0]["amount"] == 252.0
+    assert doc["totalAmount"] == sum(l["total"] for l in lines) - doc["extraDiscountAmount"] == 2052.0

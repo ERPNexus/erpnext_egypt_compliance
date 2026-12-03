@@ -321,7 +321,10 @@ class Invoice(BaseModel):
         seconds = INVOICE_RAW_DATA.get("posting_time").seconds
         return eta_datetime_issued_format(value, seconds)
 
-    @validator("totalSalesAmount", "netAmount", "totalAmount")
+    @validator(
+        "totalSalesAmount", "netAmount", "totalAmount", "totalDiscountAmount",
+        "totalItemsDiscountAmount", "extraDiscountAmount",
+    )
     def apply_eta_round_total_sales_amount(cls, value, values):
         return eta_round(value)
 
@@ -355,7 +358,8 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
     total_discount_amount = calculate_total_discount_amount(invoice_lines)
     total_sales_amount = sum([line.salesTotal for line in invoice_lines])
     net_amount, __legacy_total_amount = get_net_total_amount(invoice_lines)
-    total_amount = sum(line.total for line in invoice_lines)
+    extra_discount_amount = get_extra_discount_amount()
+    total_amount = sum(line.total for line in invoice_lines) - extra_discount_amount
     tax_totals = get_tax_totals(invoice_lines)
     signatures = get_signatures()
 
@@ -376,7 +380,7 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
         delivery=Delivery.get_delivery_data(INVOICE_RAW_DATA).model_dump(),
         invoiceLines=invoice_lines,
         totalDiscountAmount=total_discount_amount,
-        extraDiscountAmount=0.0,
+        extraDiscountAmount=extra_discount_amount,
         totalSalesAmount=total_sales_amount,
         netAmount=net_amount,
         totalAmount=total_amount,
@@ -631,6 +635,27 @@ def _free_row_list_rates(_item_data: Dict):
     return egp, egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
 
 
+def _has_document_discount() -> bool:
+    return bool(INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"))
+
+
+def _net_total_discount() -> bool:
+    """A document discount applied on the Net Total (ERPNext's default, also an empty value):
+    ERPNext distributes it into the rows, so the lines carry it."""
+    return _has_document_discount() and (INVOICE_RAW_DATA.get("apply_discount_on") or "Net Total") == "Net Total"
+
+
+def get_extra_discount_amount() -> float:
+    """A document discount applied on the Grand Total comes after tax in ERPNext (rows and
+    taxes are not reduced). ETA's extraDiscountAmount is exactly that, in EGP."""
+    if not _has_document_discount() or INVOICE_RAW_DATA.get("apply_discount_on") != "Grand Total":
+        return 0.0
+    base = INVOICE_RAW_DATA.get("base_discount_amount")
+    if base is None:
+        base = (INVOICE_RAW_DATA.get("discount_amount") or 0.0) * (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+    return eta_round(base)
+
+
 def _get_sales_and_net_totals(_item_data: Dict):
 
     item_base_amount = _item_data.get("base_amount")
@@ -639,8 +664,8 @@ def _get_sales_and_net_totals(_item_data: Dict):
     base_list_rate = _item_data.get("base_price_list_rate") or 0.0
     qty = _item_data.get("qty") or 0.0
 
-    if INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"):
-        # A document discount: base_amount is before it, ERPNext's own distribution of it
+    if _net_total_discount():
+        # A document discount on the Net Total: base_amount is before it, ERPNext's own distribution of it
         # is in net_amount (base_net_amount in EGP). The lines carry it, so the document
         # totals stay the sum of the lines and extraDiscountAmount stays 0.
         base_net = _item_data.get("base_net_amount")
@@ -799,26 +824,14 @@ def calculate_total_items_discount_amount(_invoice_lines):
     return sum(line.itemsDiscount or 0.0 for line in _invoice_lines)
 
 
-def get_net_total_amount(_invoice_lines=None):
-    """(netAmount, legacy total). With the lines, netAmount is the sum of their netTotal, so a
-    document discount carried by the lines can never make the totals disagree."""
-    is_foreign_currency = INVOICE_RAW_DATA.get("conversion_rate") or INVOICE_RAW_DATA.get("_foreign_company_currency")
-
-    _base_total = INVOICE_RAW_DATA.get("base_total")
-    _net_total = INVOICE_RAW_DATA.get("net_total")
-    _base_grand_total = INVOICE_RAW_DATA.get("base_grand_total")
-    _exchange_rate = INVOICE_RAW_DATA.get("conversion_rate") or INVOICE_RAW_DATA.get("_exchange_rate") or 1
-
+def get_net_total_amount(_invoice_lines):
+    """(netAmount, legacy total). netAmount is the sum of the lines' netTotal, so a document
+    discount carried by the lines can never make the totals disagree."""
+    _net_amount = eta_round(sum(line.netTotal for line in _invoice_lines))
     if INVOICE_RAW_DATA.get("currency") == "EGP":
-        _net_amount = _net_total * _exchange_rate
-        _total_amount = _base_grand_total
+        _total_amount = INVOICE_RAW_DATA.get("base_grand_total")
     else:
-        _net_amount = _base_total
-        _total_amount = _base_total 
-
-    if _invoice_lines is not None:
-        _net_amount = eta_round(sum(line.netTotal for line in _invoice_lines))
-
+        _total_amount = INVOICE_RAW_DATA.get("base_total")
     return _net_amount, _total_amount
 
 
