@@ -65,7 +65,7 @@ class InvoiceLine(BaseModel):
     itemCode: str
     internalCode: str = Field(default=None)
     unitType: str
-    quantity: float
+    quantity: float = Field(..., gt=0)
     salesTotal: float
     netTotal: float
     total: float

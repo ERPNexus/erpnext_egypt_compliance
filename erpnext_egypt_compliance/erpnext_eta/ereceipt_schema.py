@@ -141,7 +141,7 @@ class SingleItemData(BaseModel):
     itemType: str = Field(..., description="Item type.")
     itemCode: str = Field(..., description="Item code.")
     unitType: str = Field(..., description="Unit type.")
-    quantity: float = Field(..., description="Number of units of the defined unit type being sold.")
+    quantity: float = Field(..., gt=0, description="Number of units of the defined unit type being sold.")
     unitPrice: float = Field(..., description="cost per quantity of the product.")
     netSale: float = Field(..., description="Total amount for the receipt line after applying discount.")
     taxableItems: Optional[List[SingleTaxableItems]] = Field(

@@ -319,3 +319,10 @@ def test_blank_and_none_still_missing():
 def test_empty_list_still_missing():
     with pytest.raises(ValueError, match="taxableItems"):
         _line(taxableItems=[])
+
+
+@pytest.mark.parametrize("quantity", [0, -1])
+def test_zero_quantity_is_refused(quantity):
+    # ETA invoice v1.0: quantity must be larger than 0 (the old "not value" check used to refuse 0).
+    with pytest.raises(ValueError, match="quantity"):
+        _line(quantity=quantity)
