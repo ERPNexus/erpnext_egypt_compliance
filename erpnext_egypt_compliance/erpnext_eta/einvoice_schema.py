@@ -603,6 +603,19 @@ def _get_item_taxable_items(_item_data: Dict, net_total: float):
     return taxable_items
 
 
+def _item_vat_rate(_item_data: Dict) -> float:
+    """The row's VAT rate: the first enabled tax row that has a detail for the item, else 0."""
+    for tax in INVOICE_RAW_DATA.get("taxes") or []:
+        if tax.get("disable_eta"):
+            continue
+        detail = ItemWiseTaxDetails(data=json.loads(tax.get("item_wise_tax_detail"))).data.get(
+            _item_data.get("item_code")
+        )
+        if detail:
+            return detail[0]
+    return 0
+
+
 def _free_row_list_rates(_item_data: Dict):
     """(amountEGP, amountSold) of a free row's list price, or None for a paid row.
 
@@ -754,6 +767,7 @@ def _get_item_data(_item_data: Dict):
             "discount_rate": round(discount_amt / sales_total * 100, 5) if shown else 0.0,
             "discount_amount": discount_amt if shown else 0.0,
             "items_discount": 0.0,
+            "vat_rate": _item_vat_rate(_item_data),
         },
     )
     if line["unit_value"] != unit_value.amountEGP:

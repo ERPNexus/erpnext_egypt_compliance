@@ -50,7 +50,7 @@ LINE_KEYS = ("unit_value", "sales_total", "net_total", "discount_rate", "discoun
 def apply_line_hooks(invoice: dict, item: dict, line: dict) -> dict:
     """Let other apps override a line: every dotted path in the `eta_invoice_line` hook is
     called as fn(invoice, item, line). `line` holds the app's computed values, all in EGP
-    (LINE_KEYS). A hook returns None (leave as is) or a dict with any subset of those keys,
+    (LINE_KEYS), plus read-only `vat_rate` (the row's VAT %). A hook returns None (leave as is) or a dict with any subset of those keys,
     merged in order, so a later hook sees an earlier one's result. Amounts are EGP: for a
     foreign-currency invoice the hook returns EGP already (invoice["conversion_rate"] is
     there to convert with). Exceptions propagate, so a failing hook fails the submit loudly.

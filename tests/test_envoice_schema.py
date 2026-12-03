@@ -655,3 +655,25 @@ def test_net_total_discount_totals_equal_the_sum_of_lines(monkeypatch):
     assert doc["taxTotals"] == [{"taxType": "T1", "amount": sum(t["amount"] for l in lines for t in l["taxableItems"])}]
     assert doc["taxTotals"][0]["amount"] == 252.0
     assert doc["totalAmount"] == sum(l["total"] for l in lines) - doc["extraDiscountAmount"] == 2052.0
+
+
+def test_hook_line_carries_the_rows_vat_rate(monkeypatch):
+    got = {}
+
+    def hook(invoice, item, line):
+        got.update(line)
+
+    _line_env(monkeypatch, {"currency": "EGP", "taxes": [_TAX]}, hook)
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 100.0, "net_amount": 100.0,
+           "base_amount": 100.0, "base_price_list_rate": 100.0}
+    einvoice_schema._get_item_data(row)
+    assert got["vat_rate"] == 14
+
+
+def test_hook_line_vat_rate_is_zero_without_taxes(monkeypatch):
+    got = {}
+    _line_env(monkeypatch, {"currency": "EGP"}, lambda i, it, line: got.update(line))
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 100.0, "net_amount": 100.0,
+           "base_amount": 100.0, "base_price_list_rate": 100.0}
+    einvoice_schema._get_item_data(row)
+    assert got["vat_rate"] == 0
