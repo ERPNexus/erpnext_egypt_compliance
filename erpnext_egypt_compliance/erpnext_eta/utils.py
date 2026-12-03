@@ -74,7 +74,7 @@ def autofetch_eta_status(company):
 	if not connector:
 		return
 	# get list of submitted invoices:
-	docs = frappe.get_all("Sales Invoice", filters=[["eta_status", "=", "Submitted"]], pluck="name")
+	docs = frappe.get_all("Sales Invoice", filters=[["eta_status", "=", "Submitted"], ["company", "=", company]], pluck="name")
 	for docname in docs:
 		update_eta_docstatus(connector,docname)
 	# Background job — explicit commit so status updates are visible immediately after the run.
