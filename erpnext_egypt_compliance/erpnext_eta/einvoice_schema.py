@@ -15,6 +15,7 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 )
 from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import ItemWiseTaxDetails
 from erpnext_egypt_compliance.erpnext_eta.legacy_einvoice import _abs_values
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import item_list_rate
 INVOICE_RAW_DATA = {}
 COMPANY_DATA = {}
 # Whether item-level discounts are shown on the ETA tax invoice for the current
@@ -598,6 +599,30 @@ def _get_item_taxable_items(_item_data: Dict, net_total: float):
     return taxable_items
 
 
+def _is_unpriced_free_row(_item_data: Dict) -> bool:
+    """A free row (promotion gift) that ERPNext left without a list price."""
+    return bool(_item_data.get("is_free_item")) and not _item_data.get("base_price_list_rate")
+
+
+def _free_row_list_rate(_item_data: Dict) -> float:
+    """The list price of a free row, in the invoice currency, from Item Price. A free row
+    declared with no price would give away goods worth 0 to the tax authority, so refuse."""
+    price_list = INVOICE_RAW_DATA.get("selling_price_list")
+    rate = item_list_rate(
+        _item_data,
+        price_list,
+        customer=INVOICE_RAW_DATA.get("customer"),
+        on_date=INVOICE_RAW_DATA.get("posting_date"),
+    )
+    if not rate:
+        frappe.throw(
+            _("No list price for item {0} in price list {1}").format(
+                _item_data.get("item_code"), price_list
+            )
+        )
+    return rate
+
+
 def _get_sales_and_net_totals(_item_data: Dict):
 
     item_base_amount = _item_data.get("base_amount")
@@ -613,7 +638,10 @@ def _get_sales_and_net_totals(_item_data: Dict):
 
     # salesTotal is the pre-discount total; collapse it to netTotal when the
     # discount is not shown so ETA receives salesTotal == netTotal (no discount).
-    if SHOW_DISCOUNT and base_list_rate:
+    if _is_unpriced_free_row(_item_data):
+        # list price x qty regardless of SHOW_DISCOUNT: net stays 0, so the discount is 100%
+        _sales_total = _free_row_list_rate(_item_data) * item_exchange_rate * qty
+    elif SHOW_DISCOUNT and base_list_rate:
         _sales_total = base_list_rate * qty
     else:
         _sales_total = _net_total
@@ -626,6 +654,10 @@ def _get_item_unit_value(_item_data: Dict):
     # When the discount is not shown, ignore the price list rate so amountEGP
     # falls back to the net rate (the actual sale price, no discount declared).
     base_list_rate = (_item_data.get("base_price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0
+    free_rate = 0.0
+    if _is_unpriced_free_row(_item_data):
+        free_rate = _free_row_list_rate(_item_data)
+        base_list_rate = free_rate * (INVOICE_RAW_DATA.get("conversion_rate") or 1)
 
     if INVOICE_RAW_DATA.get("currency") == "EGP":
         return Value(
@@ -636,7 +668,7 @@ def _get_item_unit_value(_item_data: Dict):
     else:
         currency_sold = INVOICE_RAW_DATA.get("currency")
         currency_exchange_rate = _exchange_rate = INVOICE_RAW_DATA.get("conversion_rate")
-        list_rate = (_item_data.get("price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0
+        list_rate = free_rate or ((_item_data.get("price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0)
         amount_egp = base_list_rate if base_list_rate else (_item_data.get("net_rate") * (_exchange_rate or 1))
         amount_sold = list_rate if list_rate else _item_data.get("rate")
 
@@ -673,7 +705,7 @@ def _get_item_data(_item_data: Dict):
     taxable_items = _get_item_taxable_items(_item_data, net_total)
     item_total = _get_item_total(net_total, taxable_items)
     discount_amt = eta_round(sales_total - net_total)
-    if SHOW_DISCOUNT and discount_amt > 0:
+    if (SHOW_DISCOUNT or _item_data.get("is_free_item")) and discount_amt > 0:
         discount_rate = round(discount_amt / sales_total * 100, 5)
         item_discount = [Discount(rate=discount_rate, amount=discount_amt)]
     else:

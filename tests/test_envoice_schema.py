@@ -332,3 +332,63 @@ def test_return_line_negative_quantity_is_accepted():
     line = _line(quantity=-2, salesTotal=-20.0, netTotal=-20.0, total=-22.8)
     assert line.quantity == -2
     assert einvoice_schema._abs_values(line.model_dump())["quantity"] == 2
+
+
+_FREE_ROW = {
+    "item_code": "X",
+    "uom": "Nos",
+    "qty": 1.0,
+    "is_free_item": 1,
+    "base_price_list_rate": 0.0,
+    "price_list_rate": 0.0,
+    "net_rate": 0.0,
+    "rate": 0.0,
+    "base_amount": 0.0,
+    "net_amount": 0.0,
+}
+
+
+def test_free_row_gets_list_price_when_show_discount_off(monkeypatch):
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
+    assert _get_item_unit_value(_FREE_ROW) == Value(currencySold="EGP", amountEGP=100.0)
+    assert _get_sales_and_net_totals(_FREE_ROW) == (100.0, 0.0)
+
+    monkeypatch.setattr(frappe, "get_doc", lambda *a, **k: frappe._dict(as_dict=lambda: {}))
+    monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
+    monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
+    monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
+    data = einvoice_schema._get_item_data(_FREE_ROW)
+    assert data["sales_total"] == 100.0
+    assert data["net_total"] == 0.0
+    assert data["discount"] == [Discount(rate=100, amount=100)]
+
+
+def test_free_row_foreign_currency_uses_conversion_rate(monkeypatch):
+    inv = {"currency": "USD", "conversion_rate": 30.0, "selling_price_list": "PL"}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 3.0)
+    row = {**_FREE_ROW, "qty": 2.0}
+    assert _get_item_unit_value(row) == Value(
+        currencySold="USD", amountEGP=90.0, amountSold=3.0, currencyExchangeRate=30.0
+    )
+    assert _get_sales_and_net_totals(row) == (180.0, 0.0)
+
+
+def test_free_row_without_any_price_is_refused(monkeypatch):
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 0.0)
+    with pytest.raises(frappe.ValidationError, match="X"):
+        _get_sales_and_net_totals(_FREE_ROW)
+    with pytest.raises(frappe.ValidationError, match="PL"):
+        _get_item_unit_value(_FREE_ROW)
+
+
+def test_priced_free_row_and_paid_rows_are_unchanged(monkeypatch):
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP"})
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 1 / 0)
+    paid = {"base_amount": 90.0, "net_amount": 90.0, "qty": 1.0, "base_price_list_rate": 100.0}
+    assert _get_sales_and_net_totals(paid) == (100.0, 90.0)
+    row = {**_FREE_ROW, "base_price_list_rate": 100.0}  # priced already: no lookup
+    assert _get_sales_and_net_totals(row) == (100.0, 0.0)
