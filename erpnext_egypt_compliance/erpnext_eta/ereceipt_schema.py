@@ -540,7 +540,8 @@ def _calculate_item_total(_item: dict, _net_sale: float, _taxable_items: List[Si
 
 
 def _get_tax_amount(item_tax_detail: float, net_rate: float, qty: float, _exchange_rate: float) -> float:
-    return _eta_round(item_tax_detail * net_rate * qty * _exchange_rate)
+    # Returns carry negative quantities; ETA wants positive amounts (the e-invoice does the same via _abs_values).
+    return _eta_round(abs(item_tax_detail * net_rate * qty * _exchange_rate))
 
 
 def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
@@ -593,15 +594,16 @@ def _get_item_metrics(_item: dict) -> Dict:
     unit_price = _get_unit_price(_item)
     exchange_rate = _item.get("_exchange_rate") or 1
 
-    net_sale = _item.get("net_amount")
-    total_sale = net_sale + _item.get("discount_amount")
-
-    # TODO: Hardcoded
-    tax_rate = (_item.get("tax_rate") or 14) / 100
-    item_tax_amount = net_sale * tax_rate
-    item_total = _eta_round(net_sale + item_tax_amount)
+    net_sale = abs(_item.get("net_amount") or 0)
+    # ERPNext's item discount_amount is per unit.
+    total_sale = net_sale + abs(_item.get("discount_amount") or 0) * abs(_item.get("qty") or 0)
 
     taxable_items = _get_taxable_items(_item)
+    if taxable_items:
+        item_total = _eta_round(net_sale + sum(tax.amount for tax in taxable_items))
+    else:
+        # No tax rows: the row's own rate if it has one, otherwise no tax.
+        item_total = _eta_round(net_sale * (1 + (_item.get("tax_rate") or 0) / 100))
 
     item_unit_type = frappe.get_value("UOM", _item.get("uom"), "eta_uom") or frappe.get_value(
         "ETA Settings", "ETA Settings", "eta_uom"
@@ -633,7 +635,7 @@ def get_pos_receipt_item_data() -> List[SingleItemData]:
                 internalCode=item.get("item_code"),
                 description=item.get("item_name"),
                 itemType=item.get("eta_code_type", "EGS"),
-                quantity=item.get("qty"),
+                quantity=abs(item.get("qty") or 0),
                 itemCode=item_metrics.get("item_code"),
                 unitType=item_metrics.get("item_unit_type"),
                 unitPrice=item_metrics.get("unit_price"),
