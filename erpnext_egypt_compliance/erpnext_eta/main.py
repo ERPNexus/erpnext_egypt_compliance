@@ -54,8 +54,10 @@ def get_batch_invoices(company):
     try:
         
         einvoices=[]
-        connector = get_company_eta_connector(company)
-        
+        connector = get_company_eta_connector(company, throw_if_no_connector=False)
+        if not connector:
+            return
+
         if connector.submission_mode=="Manual":
             return
 
@@ -63,6 +65,7 @@ def get_batch_invoices(company):
         docs = frappe.get_all(
             "Sales Invoice",
             filters=[
+                ["company", "=", company],
                 ["eta_signature", "!=", ""],
                 ["docstatus", "=", 1],
                 ["eta_status", "=", ""],
@@ -96,7 +99,7 @@ def get_batch_invoices(company):
                
                  
     except Exception as e:
-        frappe.log_error("Auto Submission Error", f"Failed to submit e-invoice  {0}").format(str(e))
+        frappe.log_error(title="Auto Submission Error", message=frappe.get_traceback())
         
 
 def autosubmit_eta_batch_process():
@@ -106,7 +109,7 @@ def autosubmit_eta_batch_process():
         try:
             get_batch_invoices(company)
         except Exception as e:
-            frappe.log_error("Auto Submission Error").format(str(e))
+            frappe.log_error(title="Auto Submission Error", message=frappe.get_traceback())
 
 
 def autosubmit_eta_live_submission(docname, connector):
