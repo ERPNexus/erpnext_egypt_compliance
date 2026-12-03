@@ -698,3 +698,13 @@ def test_hook_line_vat_rate_falls_back_to_first_enabled_row(monkeypatch):
            "base_amount": 100.0, "base_price_list_rate": 100.0}
     einvoice_schema._get_item_data(row)
     assert got["vat_rate"] == 5
+
+
+def test_hook_changing_an_egp_unit_value_keeps_the_amount_sold_empty(monkeypatch):
+    """An EGP invoice has no amountSold / currencyExchangeRate (None): changing amountEGP must not break."""
+    _line_env(monkeypatch, {"currency": "EGP"}, lambda i, it, line: {"unit_value": 100.0})
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)  # the fork's own unit value is the net 90
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 90.0, "net_amount": 90.0,
+           "base_amount": 90.0, "base_price_list_rate": 100.0}
+    data = einvoice_schema._get_item_data(row)
+    assert data["unit_value"] == Value(currencySold="EGP", amountEGP=100.0)

@@ -779,7 +779,7 @@ def _get_item_data(_item_data: Dict):
         if unit_value.amountSold is not None and unit_value.currencyExchangeRate:
             # sold x rate must keep equalling EGP
             changes["amountSold"] = line["unit_value"] / unit_value.currencyExchangeRate
-        unit_value = Value(**{**unit_value.dict(), **changes})
+        unit_value = Value(**{**unit_value.dict(exclude_none=True), **changes})
     sales_total, net_total = line["sales_total"], line["net_total"]
     # taxes follow the final net total (a hook may have changed it)
     taxable_items = _get_item_taxable_items(_item_data, net_total)
