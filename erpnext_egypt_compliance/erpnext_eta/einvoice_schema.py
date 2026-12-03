@@ -15,7 +15,7 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 )
 from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import ItemWiseTaxDetails
 from erpnext_egypt_compliance.erpnext_eta.legacy_einvoice import _abs_values
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
 INVOICE_RAW_DATA = {}
 COMPANY_DATA = {}
 # Whether item-level discounts are shown on the ETA tax invoice for the current
@@ -711,12 +711,28 @@ def _get_item_data(_item_data: Dict):
     )
     unit_value = _get_item_unit_value(_item_data)
     sales_total, net_total = _get_sales_and_net_totals(_item_data)
-    taxable_items = _get_item_taxable_items(_item_data, net_total)
-    item_total = _get_item_total(net_total, taxable_items)
     discount_amt = eta_round(sales_total - net_total)
-    if (SHOW_DISCOUNT or _item_data.get("is_free_item")) and discount_amt > 0:
-        discount_rate = round(discount_amt / sales_total * 100, 5)
-        item_discount = [Discount(rate=discount_rate, amount=discount_amt)]
+    shown = (SHOW_DISCOUNT or _item_data.get("is_free_item")) and discount_amt > 0
+    line = apply_line_hooks(
+        INVOICE_RAW_DATA,
+        _item_data,
+        {
+            "unit_value": unit_value.amountEGP,
+            "sales_total": sales_total,
+            "net_total": net_total,
+            "discount_rate": round(discount_amt / sales_total * 100, 5) if shown else 0.0,
+            "discount_amount": discount_amt if shown else 0.0,
+            "items_discount": 0.0,
+        },
+    )
+    if line["unit_value"] != unit_value.amountEGP:
+        unit_value = Value(**{**unit_value.dict(), "amountEGP": line["unit_value"]})
+    sales_total, net_total = line["sales_total"], line["net_total"]
+    # taxes follow the final net total (a hook may have changed it)
+    taxable_items = _get_item_taxable_items(_item_data, net_total)
+    item_total = _get_item_total(net_total, taxable_items) - line["items_discount"]
+    if line["discount_amount"] > 0:
+        item_discount = [Discount(rate=line["discount_rate"], amount=line["discount_amount"])]
     else:
         item_discount = None
 
@@ -733,6 +749,7 @@ def _get_item_data(_item_data: Dict):
         "eta_taxable_items": taxable_items,
         "total": item_total,
         "discount": item_discount,
+        "items_discount": line["items_discount"],
     }
 
 
@@ -756,7 +773,7 @@ def get_invoice_lines():
                 taxableItems=item_data.get("eta_taxable_items"),
                 valueDifference=0.0,
                 totalTaxableFees=0.0,
-                itemsDiscount=0.0,
+                itemsDiscount=item_data.get("items_discount"),
             )
         )
     return invoice_lines

@@ -42,3 +42,21 @@ def item_list_rate(item: dict, price_list: str | None, customer: str | None = No
         base = best(stock_uom)
         price = base * flt(item.get("conversion_factor") or 1) if base is not None else 0.0
     return flt(price)
+
+
+LINE_KEYS = ("unit_value", "sales_total", "net_total", "discount_rate", "discount_amount", "items_discount")
+
+
+def apply_line_hooks(invoice: dict, item: dict, line: dict) -> dict:
+    """Let other apps override a line: every dotted path in the `eta_invoice_line` hook is
+    called as fn(invoice, item, line). `line` holds the app's computed values, all in EGP
+    (LINE_KEYS). A hook returns None (leave as is) or a dict with any subset of those keys,
+    merged in order, so a later hook sees an earlier one's result. Amounts are EGP: for a
+    foreign-currency invoice the hook returns EGP already (invoice["conversion_rate"] is
+    there to convert with). Exceptions propagate, so a failing hook fails the submit loudly.
+    With no hook registered the line comes back unchanged."""
+    for path in frappe.get_hooks("eta_invoice_line") or []:
+        result = frappe.get_attr(path)(invoice, item, dict(line))
+        if result:
+            line = {**line, **{k: v for k, v in result.items() if k in LINE_KEYS}}
+    return line

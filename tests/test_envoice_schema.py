@@ -427,3 +427,66 @@ def test_free_row_with_its_own_list_price_skips_item_price_and_is_a_100_percent_
     data = einvoice_schema._get_item_data(row)
     assert (data["sales_total"], data["net_total"]) == (100.0, 0.0)
     assert data["discount"] == [Discount(rate=100, amount=100)]
+
+
+def _line_env(monkeypatch, invoice, hook=None):
+    """Everything _get_item_data touches except the line maths, faked; an optional hook."""
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", invoice)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", True)
+    monkeypatch.setattr(frappe, "get_doc", lambda *a, **k: frappe._dict(as_dict=lambda: {}))
+    monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
+    monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
+    fns = {"t.hook": hook} if hook else {}
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: list(fns) if name == "eta_invoice_line" else [])
+    monkeypatch.setattr(frappe, "get_attr", lambda path: fns[path])
+
+
+_TAX = {
+    "eta_tax_type": "T1",
+    "eta_tax_sub_type": "V009",
+    "item_wise_tax_detail": '{"X": [14, 14]}',
+}
+
+
+def test_option_two_line_totals(monkeypatch):
+    def hook(invoice, item, line):
+        return {"unit_value": 100.0, "sales_total": 100.0, "net_total": 100.0,
+                "discount_rate": 0.0, "discount_amount": 0.0, "items_discount": 114.0}
+
+    _line_env(monkeypatch, {"currency": "EGP", "taxes": [_TAX]}, hook)
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 100.0, "net_amount": 100.0,
+           "base_amount": 100.0, "base_price_list_rate": 100.0}
+    data = einvoice_schema._get_item_data(row)
+    assert data["items_discount"] == 114.0
+    assert [t.amount for t in data["eta_taxable_items"]] == [14.0]
+    assert data["total"] == 0.0
+    assert data["discount"] is None
+    assert data["unit_value"] == Value(currencySold="EGP", amountEGP=100.0)
+
+
+def test_foreign_currency_line_override_is_converted(monkeypatch):
+    got = {}
+
+    def hook(invoice, item, line):
+        got.update(line)
+        return {"unit_value": 120.0, "sales_total": 120.0, "net_total": 100.0,
+                "discount_rate": 16.66667, "discount_amount": 20.0}
+
+    _line_env(monkeypatch, {"currency": "USD", "conversion_rate": 50.0}, hook)
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 2.0, "rate": 2.0, "net_amount": 2.0,
+           "base_amount": 100.0, "price_list_rate": 2.0, "base_price_list_rate": 100.0}
+    data = einvoice_schema._get_item_data(row)
+    assert (got["unit_value"], got["sales_total"], got["net_total"]) == (100.0, 100.0, 100.0)  # EGP in
+    assert data["unit_value"].amountEGP == 120.0  # EGP out, unchanged
+    assert data["unit_value"].amountSold == 2.0 and data["unit_value"].currencyExchangeRate == 50.0
+    assert (data["sales_total"], data["net_total"]) == (120.0, 100.0)
+    assert data["discount"] == [Discount(rate=16.66667, amount=20.0)]
+
+
+def test_no_hook_free_row_keeps_task_2_behaviour(monkeypatch):
+    _line_env(monkeypatch, {"currency": "EGP", "selling_price_list": "PL", "taxes": [_TAX]})
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
+    data = einvoice_schema._get_item_data({**_FREE_ROW})
+    assert (data["sales_total"], data["net_total"], data["total"], data["items_discount"]) == (100.0, 0.0, 0.0, 0.0)
+    assert data["discount"] == [Discount(rate=100, amount=100)]
+    assert [(t.rate, t.amount) for t in data["eta_taxable_items"]] == [(14, 0.0)]

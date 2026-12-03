@@ -17,6 +17,9 @@ doctype_js = {
 	"Sales Taxes and Charges Template": "erpnext_eta/public/js/sales_taxes_and_charges_template.js",
 }
 
+# Extension point (the app registers none itself): another app may add
+#   eta_invoice_line = ["its.dotted.path"]
+# called as fn(invoice, item, line) for every invoice line; see erpnext_eta/line_hooks.py.
 doc_events = {
     "Company": {
         "validate": "erpnext_egypt_compliance.erpnext_eta.company.validate_eta_activity_code",
