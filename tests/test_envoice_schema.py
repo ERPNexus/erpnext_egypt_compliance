@@ -16,14 +16,16 @@ from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import (
 
 
 def test_eta_round(db_transaction):
-    assert eta_round(1.2345) == 1.23
-    assert eta_round(1.2355) == 1.24
+    # The default is 5 decimals (ETA's rule, since 7b6f2f11); only decimal=0 falls back to the net_rate precision.
+    assert eta_round(1.2345) == 1.2345
+    assert eta_round(1.234567) == 1.23457
     assert eta_round(1.2345, 0) == 1.23
-    assert eta_round(1.2355) == 1.24
+    assert eta_round(1.2355, 0) == 1.24
     assert eta_round(1.2345, 3) == 1.234
     assert eta_round(1.2355, 3) == 1.236
     assert eta_round(1.2345, 4) == 1.2345
     assert eta_round(1.2355, 4) == 1.2355
+    assert eta_round(1.23456789, 9) == 1.23457  # never more than 5
 
 
 @pytest.mark.parametrize(
@@ -179,17 +181,17 @@ def test_discount_object_construction():
     [
         (
             {
-                "_foreign_company_currency": True,
+                "currency": "USD",
                 "base_total": 10,
                 "net_total": 30,
                 "base_grand_total": 20,
                 "_exchange_rate": 5,
             },
-            (10 * 5, 30 * 5),
+            (10, 10),
         ),
         (
             {
-                "_foreign_company_currency": False,
+                "currency": "EGP",
                 "base_total": 10,
                 "net_total": 30,
                 "base_grand_total": 20,
