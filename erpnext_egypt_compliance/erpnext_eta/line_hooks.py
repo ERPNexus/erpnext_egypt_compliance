@@ -3,7 +3,8 @@ from frappe.utils import flt, nowdate
 
 
 def item_list_rate(item: dict, price_list: str | None, customer: str | None = None, on_date=None) -> float:
-    """The list price of an invoice row, from Item Price.
+    """The list price of an invoice row, from Item Price, in the PRICE LIST currency (the caller
+    converts it: plc_conversion_rate to company currency).
 
     ERPNext resets price_list_rate to 0 on free rows (is_free_item), but the Item Price still
     holds the list price. Look it up by (item, price list, row uom); when the row's uom has no

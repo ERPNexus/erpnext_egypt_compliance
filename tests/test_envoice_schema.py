@@ -366,7 +366,7 @@ def test_free_row_gets_list_price_when_show_discount_off(monkeypatch):
 
 
 def test_free_row_foreign_currency_uses_conversion_rate(monkeypatch):
-    inv = {"currency": "USD", "conversion_rate": 30.0, "selling_price_list": "PL"}
+    inv = {"currency": "USD", "conversion_rate": 30.0, "plc_conversion_rate": 30.0, "selling_price_list": "PL"}
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
     monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 3.0)
     row = {**_FREE_ROW, "qty": 2.0}
@@ -392,3 +392,38 @@ def test_priced_free_row_and_paid_rows_are_unchanged(monkeypatch):
     assert _get_sales_and_net_totals(paid) == (100.0, 90.0)
     row = {**_FREE_ROW, "base_price_list_rate": 100.0}  # priced already: no lookup
     assert _get_sales_and_net_totals(row) == (100.0, 0.0)
+
+
+def test_free_row_usd_price_list_on_egp_invoice(monkeypatch):
+    inv = {"currency": "EGP", "conversion_rate": 1.0, "plc_conversion_rate": 30.0, "selling_price_list": "PL"}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 3.0)  # USD
+    row = {**_FREE_ROW, "qty": 2.0}
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=90.0)
+    assert _get_sales_and_net_totals(row) == (180.0, 0.0)
+
+
+def test_free_row_egp_price_list_on_usd_invoice(monkeypatch):
+    inv = {"currency": "USD", "conversion_rate": 30.0, "plc_conversion_rate": 1.0, "selling_price_list": "PL"}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 90.0)  # EGP
+    row = {**_FREE_ROW, "qty": 2.0}
+    assert _get_item_unit_value(row) == Value(
+        currencySold="USD", amountEGP=90.0, amountSold=3.0, currencyExchangeRate=30.0
+    )
+    assert _get_sales_and_net_totals(row) == (180.0, 0.0)
+
+
+def test_free_row_with_its_own_list_price_skips_item_price_and_is_a_100_percent_discount(monkeypatch):
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP"})
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 1 / 0)
+    row = {**_FREE_ROW, "base_price_list_rate": 100.0}
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=100.0)
+    monkeypatch.setattr(frappe, "get_doc", lambda *a, **k: frappe._dict(as_dict=lambda: {}))
+    monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
+    monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
+    monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
+    data = einvoice_schema._get_item_data(row)
+    assert (data["sales_total"], data["net_total"]) == (100.0, 0.0)
+    assert data["discount"] == [Discount(rate=100, amount=100)]

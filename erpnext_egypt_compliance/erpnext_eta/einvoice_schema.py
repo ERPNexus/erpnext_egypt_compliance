@@ -599,28 +599,36 @@ def _get_item_taxable_items(_item_data: Dict, net_total: float):
     return taxable_items
 
 
-def _is_unpriced_free_row(_item_data: Dict) -> bool:
-    """A free row (promotion gift) that ERPNext left without a list price."""
-    return bool(_item_data.get("is_free_item")) and not _item_data.get("base_price_list_rate")
+def _free_row_list_rates(_item_data: Dict):
+    """(amountEGP, amountSold) of a free row's list price, or None for a paid row.
 
-
-def _free_row_list_rate(_item_data: Dict) -> float:
-    """The list price of a free row, in the invoice currency, from Item Price. A free row
-    declared with no price would give away goods worth 0 to the tax authority, so refuse."""
+    A free row (promotion gift) must go out at its list price with a 100% discount. ERPNext
+    resets its price_list_rate to 0, so the price comes from Item Price. Item Price is in the
+    PRICE LIST currency; ERPNext's own relation turns it into company currency (EGP) with
+    plc_conversion_rate, and into the invoice currency with conversion_rate. A free row that
+    already carries a list price keeps it. A free row with no price anywhere is refused: it
+    would give away goods worth 0 to the tax authority."""
+    if not _item_data.get("is_free_item"):
+        return None
+    egp = _item_data.get("base_price_list_rate") or 0.0
+    if egp:
+        sold = _item_data.get("price_list_rate") or egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+        return egp, sold
     price_list = INVOICE_RAW_DATA.get("selling_price_list")
-    rate = item_list_rate(
+    price = item_list_rate(
         _item_data,
         price_list,
         customer=INVOICE_RAW_DATA.get("customer"),
         on_date=INVOICE_RAW_DATA.get("posting_date"),
     )
-    if not rate:
+    if not price:
         frappe.throw(
             _("No list price for item {0} in price list {1}").format(
                 _item_data.get("item_code"), price_list
             )
         )
-    return rate
+    egp = price * (INVOICE_RAW_DATA.get("plc_conversion_rate") or 1)
+    return egp, egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
 
 
 def _get_sales_and_net_totals(_item_data: Dict):
@@ -638,9 +646,10 @@ def _get_sales_and_net_totals(_item_data: Dict):
 
     # salesTotal is the pre-discount total; collapse it to netTotal when the
     # discount is not shown so ETA receives salesTotal == netTotal (no discount).
-    if _is_unpriced_free_row(_item_data):
+    free = _free_row_list_rates(_item_data)
+    if free:
         # list price x qty regardless of SHOW_DISCOUNT: net stays 0, so the discount is 100%
-        _sales_total = _free_row_list_rate(_item_data) * item_exchange_rate * qty
+        _sales_total = free[0] * qty
     elif SHOW_DISCOUNT and base_list_rate:
         _sales_total = base_list_rate * qty
     else:
@@ -654,10 +663,10 @@ def _get_item_unit_value(_item_data: Dict):
     # When the discount is not shown, ignore the price list rate so amountEGP
     # falls back to the net rate (the actual sale price, no discount declared).
     base_list_rate = (_item_data.get("base_price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0
+    free = _free_row_list_rates(_item_data)
     free_rate = 0.0
-    if _is_unpriced_free_row(_item_data):
-        free_rate = _free_row_list_rate(_item_data)
-        base_list_rate = free_rate * (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+    if free:
+        base_list_rate, free_rate = free
 
     if INVOICE_RAW_DATA.get("currency") == "EGP":
         return Value(
