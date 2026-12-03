@@ -380,7 +380,7 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
         totalSalesAmount=total_sales_amount,
         netAmount=net_amount,
         totalAmount=total_amount,
-        totalItemsDiscountAmount=total_discount_amount,
+        totalItemsDiscountAmount=calculate_total_items_discount_amount(invoice_lines),
         taxTotals=tax_totals,
         signatures=signatures,
     )
@@ -726,11 +726,15 @@ def _get_item_data(_item_data: Dict):
         },
     )
     if line["unit_value"] != unit_value.amountEGP:
-        unit_value = Value(**{**unit_value.dict(), "amountEGP": line["unit_value"]})
+        changes = {"amountEGP": line["unit_value"]}
+        if unit_value.amountSold is not None and unit_value.currencyExchangeRate:
+            # sold x rate must keep equalling EGP
+            changes["amountSold"] = line["unit_value"] / unit_value.currencyExchangeRate
+        unit_value = Value(**{**unit_value.dict(), **changes})
     sales_total, net_total = line["sales_total"], line["net_total"]
     # taxes follow the final net total (a hook may have changed it)
     taxable_items = _get_item_taxable_items(_item_data, net_total)
-    item_total = _get_item_total(net_total, taxable_items) - line["items_discount"]
+    item_total = eta_round(_get_item_total(net_total, taxable_items) - line["items_discount"])
     if line["discount_amount"] > 0:
         item_discount = [Discount(rate=line["discount_rate"], amount=line["discount_amount"])]
     else:
@@ -782,6 +786,11 @@ def get_invoice_lines():
 def calculate_total_discount_amount(_invoice_lines):
     invoice_discounts_list = [line.discount for line in _invoice_lines]
     return sum([sum([d.amount for d in discount]) for discount in invoice_discounts_list if discount])
+
+
+def calculate_total_items_discount_amount(_invoice_lines):
+    """The sum of the lines' itemsDiscount (not the commercial discounts)."""
+    return sum(line.itemsDiscount or 0.0 for line in _invoice_lines)
 
 
 def get_net_total_amount():

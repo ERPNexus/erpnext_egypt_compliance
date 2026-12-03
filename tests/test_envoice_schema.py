@@ -6,6 +6,7 @@ from erpnext_egypt_compliance.erpnext_eta.utils import eta_round
 import erpnext_egypt_compliance.erpnext_eta.einvoice_schema as einvoice_schema
 from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import (
     Discount,
+    calculate_total_discount_amount,
     _get_item_code_and_type,
     _get_item_unit_value,
     _get_sales_and_net_totals,
@@ -478,7 +479,8 @@ def test_foreign_currency_line_override_is_converted(monkeypatch):
     data = einvoice_schema._get_item_data(row)
     assert (got["unit_value"], got["sales_total"], got["net_total"]) == (100.0, 100.0, 100.0)  # EGP in
     assert data["unit_value"].amountEGP == 120.0  # EGP out, unchanged
-    assert data["unit_value"].amountSold == 2.0 and data["unit_value"].currencyExchangeRate == 50.0
+    # sold x rate must still equal EGP once the hook changed the unit value
+    assert data["unit_value"].amountSold == 2.4 and data["unit_value"].currencyExchangeRate == 50.0
     assert (data["sales_total"], data["net_total"]) == (120.0, 100.0)
     assert data["discount"] == [Discount(rate=16.66667, amount=20.0)]
 
@@ -490,3 +492,34 @@ def test_no_hook_free_row_keeps_task_2_behaviour(monkeypatch):
     assert (data["sales_total"], data["net_total"], data["total"], data["items_discount"]) == (100.0, 0.0, 0.0, 0.0)
     assert data["discount"] == [Discount(rate=100, amount=100)]
     assert [(t.rate, t.amount) for t in data["eta_taxable_items"]] == [(14, 0.0)]
+
+
+def test_foreign_currency_unit_value_untouched_by_hook_keeps_amount_sold(monkeypatch):
+    _line_env(monkeypatch, {"currency": "USD", "conversion_rate": 50.0}, lambda i, it, line: {"items_discount": 1.0})
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 2.0, "rate": 2.0, "net_amount": 2.0,
+           "base_amount": 100.0, "price_list_rate": 2.0, "base_price_list_rate": 100.0}
+    assert einvoice_schema._get_item_data(row)["unit_value"].amountSold == 2.0
+
+
+def test_line_total_is_rounded(monkeypatch):
+    _line_env(monkeypatch, {"currency": "EGP"}, lambda i, it, line: {"net_total": 10.123456789})
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 10.0, "net_amount": 10.0,
+           "base_amount": 10.0, "base_price_list_rate": 10.0}
+    assert einvoice_schema._get_item_data(row)["total"] == 10.12346
+
+
+def _lines(*pairs):
+    """Invoice-line stand-ins: (discount amount, itemsDiscount) per line."""
+    return [
+        frappe._dict(discount=[Discount(rate=1, amount=d)] if d else None, itemsDiscount=i) for d, i in pairs
+    ]
+
+
+def test_total_items_discount_is_sum_of_line_items_discount():
+    lines = _lines((100, 0), (0, 0), (0, 114))
+    assert einvoice_schema.calculate_total_items_discount_amount(lines) == 114
+    assert calculate_total_discount_amount(lines) == 100
+
+
+def test_total_items_discount_zero_with_line_discount_only():
+    assert einvoice_schema.calculate_total_items_discount_amount(_lines((100, 0), (20, 0))) == 0
