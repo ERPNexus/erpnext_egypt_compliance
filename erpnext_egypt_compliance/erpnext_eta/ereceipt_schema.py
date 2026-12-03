@@ -141,7 +141,7 @@ class SingleItemData(BaseModel):
     itemType: str = Field(..., description="Item type.")
     itemCode: str = Field(..., description="Item code.")
     unitType: str = Field(..., description="Unit type.")
-    quantity: float = Field(..., gt=0, description="Number of units of the defined unit type being sold.")
+    quantity: float = Field(..., description="Number of units of the defined unit type being sold.")
     unitPrice: float = Field(..., description="cost per quantity of the product.")
     netSale: float = Field(..., description="Total amount for the receipt line after applying discount.")
     taxableItems: Optional[List[SingleTaxableItems]] = Field(
@@ -159,6 +159,12 @@ class SingleItemData(BaseModel):
     # valueDifference: Optional[float] = Field(
     #     default=0, description="Value difference when selling goods already taxed."
     # )
+    @validator('quantity')
+    def quantity_must_not_be_zero(cls, value):
+        if value == 0:
+            raise ValueError("quantity must be larger than 0")
+        return value
+
     @validator('netSale', 'quantity', 'unitPrice', 'totalSale', 'total', pre=True, always=True)
     def round_float_values(cls, value):
         return frappe.utils.flt(value, 5)

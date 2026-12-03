@@ -65,7 +65,7 @@ class InvoiceLine(BaseModel):
     itemCode: str
     internalCode: str = Field(default=None)
     unitType: str
-    quantity: float = Field(..., gt=0)
+    quantity: float
     salesTotal: float
     netTotal: float
     total: float
@@ -79,6 +79,13 @@ class InvoiceLine(BaseModel):
     @root_validator(pre=True)
     def validate_mandatories(cls, values):
         return validate_mandatory_fields(cls, values)
+
+    @validator("quantity")
+    def quantity_must_not_be_zero(cls, value):
+        # Returns (credit notes) carry negative qty until _abs_values; only zero is refused.
+        if value == 0:
+            raise ValueError("quantity must be larger than 0")
+        return value
 
     @validator("itemType")
     def item_type_must_be_one_of(cls, value, values):

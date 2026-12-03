@@ -321,8 +321,14 @@ def test_empty_list_still_missing():
         _line(taxableItems=[])
 
 
-@pytest.mark.parametrize("quantity", [0, -1])
-def test_zero_quantity_is_refused(quantity):
+def test_zero_quantity_is_refused():
     # ETA invoice v1.0: quantity must be larger than 0 (the old "not value" check used to refuse 0).
     with pytest.raises(ValueError, match="quantity"):
-        _line(quantity=quantity)
+        _line(quantity=0)
+
+
+def test_return_line_negative_quantity_is_accepted():
+    # ERPNext return rows carry negative qty; _abs_values normalises the sign afterwards.
+    line = _line(quantity=-2, salesTotal=-20.0, netTotal=-20.0, total=-22.8)
+    assert line.quantity == -2
+    assert einvoice_schema._abs_values(line.model_dump())["quantity"] == 2
