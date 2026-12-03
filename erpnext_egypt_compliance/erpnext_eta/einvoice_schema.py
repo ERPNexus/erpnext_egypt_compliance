@@ -771,7 +771,10 @@ def validate_mandatory_fields(cls, values):
         if isinstance(value, str):
             value = value.strip()
 
-        if field_name in required_fields and not value:
+        # 0 and 0.0 are values (a free item has a zero net total); only None,
+        # blank strings and empty lists/dicts are missing.
+        is_missing = value is None or (not value and not isinstance(value, (int, float)))
+        if field_name in required_fields and is_missing:
             error_fields.append(f"Field '{field_name}' is required")
 
     if error_fields:

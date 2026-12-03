@@ -275,3 +275,45 @@ def test_resolve_show_discount(monkeypatch, company_flag, price_list_flag, selli
     monkeypatch.setattr(frappe, "get_value", lambda *args, **kwargs: price_list_flag)
     company_data = {"show_discount_on_tax_invoice": company_flag}
     assert _resolve_show_discount(company_data, selling_price_list) is expected
+
+
+# --- "0 is not missing" -----------------------------------------------------
+
+def _line_values(**overrides):
+    values = dict(
+        description="Item",
+        itemType="EGS",
+        itemCode="EG-1-1",
+        unitType="EA",
+        quantity=1,
+        salesTotal=10.0,
+        netTotal=10.0,
+        total=11.4,
+        taxableItems=[{"taxType": "T1", "subType": "V009", "amount": 1.4, "rate": 14}],
+        unitValue={"currencySold": "EGP", "amountEGP": 10.0},
+    )
+    values.update(overrides)
+    return values
+
+
+def _line(**overrides):
+    return einvoice_schema.InvoiceLine(**_line_values(**overrides))
+
+
+def test_zero_is_not_missing():
+    line = _line(netTotal=0.0, salesTotal=0.0, total=0.0, quantity=1)
+    assert line.netTotal == 0.0
+    assert line.salesTotal == 0.0
+    assert line.total == 0.0
+
+
+def test_blank_and_none_still_missing():
+    with pytest.raises(ValueError, match="description"):
+        _line(description="")
+    with pytest.raises(ValueError, match="itemCode"):
+        _line(itemCode=None)
+
+
+def test_empty_list_still_missing():
+    with pytest.raises(ValueError, match="taxableItems"):
+        _line(taxableItems=[])
