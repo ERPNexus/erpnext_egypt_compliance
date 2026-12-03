@@ -425,9 +425,17 @@ def download_eta_ereceipt_json(docname, file_content):
     frappe.local.response.type = "download"
 
 
+def notify_return_not_sent() -> None:
+    """Return receipts (type r + reference to the original receipt UUID) are not built yet."""
+    frappe.msgprint(_("Return receipts are not sent to ETA yet"), alert=True, indicator="orange")
+
+
 @frappe.whitelist()
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
+    if frappe.db.get_value(doctype, docname, "is_return"):
+        notify_return_not_sent()
+        return
     try:
         ereceipt = build_erceipt_json(docname, doctype)
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
@@ -554,6 +562,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
             items_tax_detail_list = ItemWiseTaxDetails(data=item_wise_tax_detail_asjson)
 
             item_tax_detail = items_tax_detail_list.data.get(_item.get("item_code"))
+            if not item_tax_detail:
+                continue
             amount = _get_tax_amount(
                 (item_tax_detail[0] / 100),
                 _item.get("net_rate"),

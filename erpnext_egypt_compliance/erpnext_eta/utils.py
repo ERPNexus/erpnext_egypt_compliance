@@ -70,7 +70,9 @@ def get_company_eta_connector(company, throw_if_no_connector=True):
 
 
 def autofetch_eta_status(company):
-	connector = get_company_eta_connector(company)
+	connector = get_company_eta_connector(company, throw_if_no_connector=False)
+	if not connector:
+		return
 	# get list of submitted invoices:
 	docs = frappe.get_all("Sales Invoice", filters=[["eta_status", "=", "Submitted"]], pluck="name")
 	for docname in docs:
@@ -162,7 +164,7 @@ def check_unsigned_invoices_and_notify():
 	companies = frappe.get_all("Company", pluck="name")
 	for company in companies:
 		try:
-			connector = get_company_eta_connector(company)
+			connector = get_company_eta_connector(company, throw_if_no_connector=False)
 			
 			if not connector:
 				continue
@@ -230,7 +232,7 @@ def check_not_submitted_invoices_and_notify():
 	companies = frappe.get_all("Company", pluck="name")
 	for company in companies:
 		try:
-			connector = get_company_eta_connector(company)
+			connector = get_company_eta_connector(company, throw_if_no_connector=False)
 			
 			if not connector:
 				continue

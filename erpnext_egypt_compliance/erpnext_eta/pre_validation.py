@@ -179,7 +179,11 @@ def _validate_ereceipt_before_submit(doc):
     Run e-receipt Pydantic validation (mirrors e-invoice validation but for receipts).
     Raises a user-friendly error if validation fails.
     """
-    from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import build_erceipt_json
+    from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import build_erceipt_json, notify_return_not_sent
+
+    if doc.get("is_return"):
+        notify_return_not_sent()
+        return
 
     try:
         build_erceipt_json(doc.name, doctype=doc.doctype)

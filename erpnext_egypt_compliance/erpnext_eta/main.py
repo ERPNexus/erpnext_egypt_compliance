@@ -92,7 +92,7 @@ def get_batch_invoices(company):
                 einvoices.append(inv)
 
         if not einvoices:
-            frappe.logger().error(f"No invoices to submit for {company}")
+            frappe.logger().info(f"No invoices to submit for {company}")
             return  
         
         submit_einvoice_background_logger(einvoices, connector , submitted_by="Agent")
