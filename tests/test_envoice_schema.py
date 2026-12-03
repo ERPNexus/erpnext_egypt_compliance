@@ -677,3 +677,24 @@ def test_hook_line_vat_rate_is_zero_without_taxes(monkeypatch):
            "base_amount": 100.0, "base_price_list_rate": 100.0}
     einvoice_schema._get_item_data(row)
     assert got["vat_rate"] == 0
+
+
+def test_hook_line_vat_rate_prefers_the_t1_tax_row(monkeypatch):
+    got = {}
+    table = {"eta_tax_type": "T4", "eta_tax_sub_type": "W010", "item_wise_tax_detail": '{"X": [1, 1]}'}
+    _line_env(monkeypatch, {"currency": "EGP", "taxes": [table, _TAX]}, lambda i, it, line: got.update(line))
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 100.0, "net_amount": 100.0,
+           "base_amount": 100.0, "base_price_list_rate": 100.0}
+    einvoice_schema._get_item_data(row)
+    assert got["vat_rate"] == 14
+
+
+def test_hook_line_vat_rate_falls_back_to_first_enabled_row(monkeypatch):
+    got = {}
+    t2 = {"eta_tax_type": "T2", "eta_tax_sub_type": "Tbl01", "item_wise_tax_detail": '{"X": [5, 5]}'}
+    off = {**_TAX, "disable_eta": 1, "item_wise_tax_detail": '{"X": [9, 9]}'}
+    _line_env(monkeypatch, {"currency": "EGP", "taxes": [off, t2]}, lambda i, it, line: got.update(line))
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 100.0, "net_amount": 100.0,
+           "base_amount": 100.0, "base_price_list_rate": 100.0}
+    einvoice_schema._get_item_data(row)
+    assert got["vat_rate"] == 5

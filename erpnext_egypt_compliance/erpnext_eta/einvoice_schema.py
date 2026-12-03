@@ -604,7 +604,9 @@ def _get_item_taxable_items(_item_data: Dict, net_total: float):
 
 
 def _item_vat_rate(_item_data: Dict) -> float:
-    """The row's VAT rate: the first enabled tax row that has a detail for the item, else 0."""
+    """The row's VAT rate: the T1 tax row's detail for the item, else the first enabled row that has
+    one, else 0."""
+    rates = []
     for tax in INVOICE_RAW_DATA.get("taxes") or []:
         if tax.get("disable_eta"):
             continue
@@ -612,8 +614,10 @@ def _item_vat_rate(_item_data: Dict) -> float:
             _item_data.get("item_code")
         )
         if detail:
-            return detail[0]
-    return 0
+            if tax.get("eta_tax_type") == "T1":
+                return detail[0]
+            rates.append(detail[0])
+    return rates[0] if rates else 0
 
 
 def _free_row_list_rates(_item_data: Dict):
