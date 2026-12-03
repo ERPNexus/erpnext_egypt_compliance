@@ -708,3 +708,13 @@ def test_hook_changing_an_egp_unit_value_keeps_the_amount_sold_empty(monkeypatch
            "base_amount": 90.0, "base_price_list_rate": 100.0}
     data = einvoice_schema._get_item_data(row)
     assert data["unit_value"] == Value(currencySold="EGP", amountEGP=100.0)
+
+
+def test_hook_changing_a_foreign_unit_value_recomputes_amount_sold(monkeypatch):
+    """USD invoice, SHOW_DISCOUNT off (unit is the net 90 EGP = 1.8 USD): the hook's 100 EGP gives 2 USD."""
+    _line_env(monkeypatch, {"currency": "USD", "conversion_rate": 50.0}, lambda i, it, line: {"unit_value": 100.0})
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    row = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 1.8, "rate": 1.8, "net_amount": 1.8,
+           "base_amount": 90.0, "price_list_rate": 2.0, "base_price_list_rate": 100.0}
+    value = einvoice_schema._get_item_data(row)["unit_value"]
+    assert (value.amountEGP, value.amountSold, value.currencyExchangeRate) == (100.0, 2.0, 50.0)
