@@ -362,6 +362,7 @@ def test_free_row_gets_list_price_when_show_discount_off(monkeypatch):
     monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
     monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
     monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])  # no installed app's line hook
     data = einvoice_schema._get_item_data(_FREE_ROW)
     assert data["sales_total"] == 100.0
     assert data["net_total"] == 0.0
@@ -427,6 +428,7 @@ def test_free_row_with_its_own_list_price_skips_item_price_and_is_a_100_percent_
     monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
     monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
     monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])  # no installed app's line hook
     data = einvoice_schema._get_item_data(row)
     assert (data["sales_total"], data["net_total"]) == (100.0, 0.0)
     assert data["discount"] == [Discount(rate=100, amount=100)]
