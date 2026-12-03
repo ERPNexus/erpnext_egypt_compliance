@@ -354,7 +354,7 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
     invoice_lines = get_invoice_lines()
     total_discount_amount = calculate_total_discount_amount(invoice_lines)
     total_sales_amount = sum([line.salesTotal for line in invoice_lines])
-    net_amount, __legacy_total_amount = get_net_total_amount()
+    net_amount, __legacy_total_amount = get_net_total_amount(invoice_lines)
     total_amount = sum(line.total for line in invoice_lines)
     tax_totals = get_tax_totals(invoice_lines)
     signatures = get_signatures()
@@ -639,7 +639,13 @@ def _get_sales_and_net_totals(_item_data: Dict):
     base_list_rate = _item_data.get("base_price_list_rate") or 0.0
     qty = _item_data.get("qty") or 0.0
 
-    if INVOICE_RAW_DATA.get("currency") == "EGP":
+    if INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"):
+        # A document discount: base_amount is before it, ERPNext's own distribution of it
+        # is in net_amount (base_net_amount in EGP). The lines carry it, so the document
+        # totals stay the sum of the lines and extraDiscountAmount stays 0.
+        base_net = _item_data.get("base_net_amount")
+        _net_total = base_net if base_net is not None else item_net_amount * item_exchange_rate
+    elif INVOICE_RAW_DATA.get("currency") == "EGP":
         _net_total = item_base_amount
     else:
         _net_total = item_net_amount * item_exchange_rate
@@ -793,7 +799,9 @@ def calculate_total_items_discount_amount(_invoice_lines):
     return sum(line.itemsDiscount or 0.0 for line in _invoice_lines)
 
 
-def get_net_total_amount():
+def get_net_total_amount(_invoice_lines=None):
+    """(netAmount, legacy total). With the lines, netAmount is the sum of their netTotal, so a
+    document discount carried by the lines can never make the totals disagree."""
     is_foreign_currency = INVOICE_RAW_DATA.get("conversion_rate") or INVOICE_RAW_DATA.get("_foreign_company_currency")
 
     _base_total = INVOICE_RAW_DATA.get("base_total")
@@ -807,6 +815,9 @@ def get_net_total_amount():
     else:
         _net_amount = _base_total
         _total_amount = _base_total 
+
+    if _invoice_lines is not None:
+        _net_amount = eta_round(sum(line.netTotal for line in _invoice_lines))
 
     return _net_amount, _total_amount
 

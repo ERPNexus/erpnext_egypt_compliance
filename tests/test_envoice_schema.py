@@ -523,3 +523,60 @@ def test_total_items_discount_is_sum_of_line_items_discount():
 
 def test_total_items_discount_zero_with_line_discount_only():
     assert einvoice_schema.calculate_total_items_discount_amount(_lines((100, 0), (20, 0))) == 0
+
+
+_DOC_DISCOUNT_ROW = {"item_code": "X", "uom": "Nos", "qty": 1.0, "net_rate": 900.0, "rate": 900.0,
+                     "net_amount": 900.0, "base_net_amount": 900.0, "base_amount": 1000.0,
+                     "price_list_rate": 1000.0, "base_price_list_rate": 1000.0}
+
+
+def test_document_discount_goes_into_line_net(monkeypatch):
+    """2 lines of 1000, 10% document discount: base_amount is pre-discount, net_amount post."""
+    inv = {"currency": "EGP", "additional_discount_percentage": 10.0, "net_total": 1800.0}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    nets = [_get_sales_and_net_totals(_DOC_DISCOUNT_ROW)[1] for _ in range(2)]
+    assert nets == [900.0, 900.0]
+    lines = [frappe._dict(netTotal=n) for n in nets]
+    assert get_net_total_amount(lines)[0] == 1800.0
+
+
+def test_document_discount_foreign_currency_uses_base_net_amount(monkeypatch):
+    inv = {"currency": "USD", "conversion_rate": 30.0, "discount_amount": 3.0}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    row = {"qty": 1.0, "net_amount": 30.0, "base_net_amount": 900.0, "base_amount": 1000.0}
+    assert _get_sales_and_net_totals(row) == (900.0, 900.0)
+    row = {"qty": 1.0, "net_amount": 30.0, "base_amount": 1000.0}  # no base_net_amount: net x rate
+    assert _get_sales_and_net_totals(row) == (900.0, 900.0)
+
+
+def test_no_document_discount_is_unchanged(monkeypatch):
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP"})
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    # base_amount is used, even if a (stale) net figure differs
+    row = {"qty": 1.0, "net_amount": 900.0, "base_net_amount": 900.0, "base_amount": 1000.0}
+    assert _get_sales_and_net_totals(row) == (1000.0, 1000.0)
+
+
+def test_document_discount_with_show_discount(monkeypatch):
+    _line_env(monkeypatch, {"currency": "EGP", "additional_discount_percentage": 10.0})
+    data = einvoice_schema._get_item_data(_DOC_DISCOUNT_ROW)
+    assert (data["sales_total"], data["net_total"]) == (1000.0, 900.0)
+    assert data["discount"] == [Discount(rate=10.0, amount=100.0)]
+
+
+def test_document_discount_leaves_free_row_at_zero_net(monkeypatch):
+    _line_env(monkeypatch, {"currency": "EGP", "selling_price_list": "PL", "discount_amount": 50.0, "taxes": [_TAX]})
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
+    data = einvoice_schema._get_item_data({**_FREE_ROW, "base_net_amount": 0.0})
+    assert (data["sales_total"], data["net_total"], data["total"]) == (100.0, 0.0, 0.0)
+    assert data["discount"] == [Discount(rate=100, amount=100)]
+
+
+def test_document_discount_reaches_the_hook_as_line_net(monkeypatch):
+    seen = {}
+    _line_env(monkeypatch, {"currency": "EGP", "additional_discount_percentage": 10.0},
+              lambda i, it, line: seen.update(line))
+    einvoice_schema._get_item_data(_DOC_DISCOUNT_ROW)
+    assert seen["net_total"] == 900.0
