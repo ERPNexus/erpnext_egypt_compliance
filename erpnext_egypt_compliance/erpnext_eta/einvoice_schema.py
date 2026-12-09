@@ -15,6 +15,7 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 )
 from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import ItemWiseTaxDetails
 from erpnext_egypt_compliance.erpnext_eta.legacy_einvoice import _abs_values
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
 INVOICE_RAW_DATA = {}
 COMPANY_DATA = {}
 # Whether item-level discounts are shown on the ETA tax invoice for the current
@@ -79,6 +80,13 @@ class InvoiceLine(BaseModel):
     @root_validator(pre=True)
     def validate_mandatories(cls, values):
         return validate_mandatory_fields(cls, values)
+
+    @validator("quantity")
+    def quantity_must_not_be_zero(cls, value):
+        # Returns (credit notes) carry negative qty until _abs_values; only zero is refused.
+        if value == 0:
+            raise ValueError("quantity must be larger than 0")
+        return value
 
     @validator("itemType")
     def item_type_must_be_one_of(cls, value, values):
@@ -313,7 +321,10 @@ class Invoice(BaseModel):
         seconds = INVOICE_RAW_DATA.get("posting_time").seconds
         return eta_datetime_issued_format(value, seconds)
 
-    @validator("totalSalesAmount", "netAmount", "totalAmount")
+    @validator(
+        "totalSalesAmount", "netAmount", "totalAmount", "totalDiscountAmount",
+        "totalItemsDiscountAmount", "extraDiscountAmount",
+    )
     def apply_eta_round_total_sales_amount(cls, value, values):
         return eta_round(value)
 
@@ -346,8 +357,9 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
     invoice_lines = get_invoice_lines()
     total_discount_amount = calculate_total_discount_amount(invoice_lines)
     total_sales_amount = sum([line.salesTotal for line in invoice_lines])
-    net_amount, __legacy_total_amount = get_net_total_amount()
-    total_amount = sum(line.total for line in invoice_lines)
+    net_amount, __legacy_total_amount = get_net_total_amount(invoice_lines)
+    extra_discount_amount = get_extra_discount_amount()
+    total_amount = sum(line.total for line in invoice_lines) - extra_discount_amount
     tax_totals = get_tax_totals(invoice_lines)
     signatures = get_signatures()
 
@@ -368,11 +380,11 @@ def get_invoice_asjson(docname: str, as_dict: bool=False):
         delivery=Delivery.get_delivery_data(INVOICE_RAW_DATA).model_dump(),
         invoiceLines=invoice_lines,
         totalDiscountAmount=total_discount_amount,
-        extraDiscountAmount=0.0,
+        extraDiscountAmount=extra_discount_amount,
         totalSalesAmount=total_sales_amount,
         netAmount=net_amount,
         totalAmount=total_amount,
-        totalItemsDiscountAmount=total_discount_amount,
+        totalItemsDiscountAmount=calculate_total_items_discount_amount(invoice_lines),
         taxTotals=tax_totals,
         signatures=signatures,
     )
@@ -591,6 +603,82 @@ def _get_item_taxable_items(_item_data: Dict, net_total: float):
     return taxable_items
 
 
+def _item_vat_rate(_item_data: Dict) -> float:
+    """The row's VAT rate: the T1 tax row's detail for the item, else the first enabled row that has
+    one, else 0."""
+    rates = []
+    for tax in INVOICE_RAW_DATA.get("taxes") or []:
+        if tax.get("disable_eta"):
+            continue
+        detail = ItemWiseTaxDetails(data=json.loads(tax.get("item_wise_tax_detail"))).data.get(
+            _item_data.get("item_code")
+        )
+        if detail:
+            if tax.get("eta_tax_type") == "T1":
+                return detail[0]
+            rates.append(detail[0])
+    return rates[0] if rates else 0
+
+
+def _free_row_list_rates(_item_data: Dict):
+    """(amountEGP, amountSold) of a free row's list price, or None for a paid row.
+
+    A free row (promotion gift) must go out at its list price with a 100% discount. ERPNext
+    resets its price_list_rate to 0, so the price comes from Item Price. Item Price is in the
+    PRICE LIST currency; ERPNext's own relation turns it into company currency (EGP) with
+    plc_conversion_rate, and into the invoice currency with conversion_rate. A free row that
+    already carries a list price keeps it. A free row with no price anywhere is refused: it
+    would give away goods worth 0 to the tax authority."""
+    if not _item_data.get("is_free_item"):
+        return None
+    egp = _item_data.get("base_price_list_rate") or 0.0
+    if egp:
+        sold = _item_data.get("price_list_rate") or egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+        return egp, sold
+    price_list = INVOICE_RAW_DATA.get("selling_price_list")
+    price = item_list_rate(
+        _item_data,
+        price_list,
+        customer=INVOICE_RAW_DATA.get("customer"),
+        on_date=INVOICE_RAW_DATA.get("posting_date"),
+    )
+    if not price:
+        frappe.throw(
+            _("No list price for item {0} in price list {1}").format(
+                _item_data.get("item_code"), price_list
+            )
+        )
+    egp = price * (INVOICE_RAW_DATA.get("plc_conversion_rate") or 1)
+    return egp, egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+
+
+def _has_document_discount() -> bool:
+    return bool(INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"))
+
+
+def _net_total_discount() -> bool:
+    """A document discount applied on the Net Total (ERPNext's default, also an empty value):
+    ERPNext distributes it into the rows, so the lines carry it."""
+    return _has_document_discount() and (INVOICE_RAW_DATA.get("apply_discount_on") or "Net Total") == "Net Total"
+
+
+def get_extra_discount_amount() -> float:
+    """A document discount applied on the Grand Total comes after tax in ERPNext (rows and
+    taxes are not reduced). ETA's extraDiscountAmount is exactly that, in EGP."""
+    if not _has_document_discount() or INVOICE_RAW_DATA.get("apply_discount_on") != "Grand Total":
+        return 0.0
+    base = INVOICE_RAW_DATA.get("base_discount_amount")
+    if base is None:
+        base = (INVOICE_RAW_DATA.get("discount_amount") or 0.0) * (INVOICE_RAW_DATA.get("conversion_rate") or 1)
+    # abs(): ERPNext negates the document discount on a return
+    # (sales_and_purchase_return.py: `doc.discount_amount = -1 * source.discount_amount`), and the
+    # document total is `sum(line.total) - extraDiscountAmount`, so a raw negative ADDED the
+    # discount. A credit note of 2280 with a 228 discount declared 2508 instead of 2052, and
+    # _abs_values then hid the sign so the document still looked plausible. ETA credit notes carry
+    # positive amounts, exactly as the lines already do.
+    return abs(eta_round(base))
+
+
 def _get_sales_and_net_totals(_item_data: Dict):
 
     item_base_amount = _item_data.get("base_amount")
@@ -599,14 +687,24 @@ def _get_sales_and_net_totals(_item_data: Dict):
     base_list_rate = _item_data.get("base_price_list_rate") or 0.0
     qty = _item_data.get("qty") or 0.0
 
-    if INVOICE_RAW_DATA.get("currency") == "EGP":
+    if _net_total_discount():
+        # A document discount on the Net Total: base_amount is before it, ERPNext's own distribution of it
+        # is in net_amount (base_net_amount in EGP). The lines carry it, so the document
+        # totals stay the sum of the lines and extraDiscountAmount stays 0.
+        base_net = _item_data.get("base_net_amount")
+        _net_total = base_net if base_net is not None else item_net_amount * item_exchange_rate
+    elif INVOICE_RAW_DATA.get("currency") == "EGP":
         _net_total = item_base_amount
     else:
         _net_total = item_net_amount * item_exchange_rate
 
     # salesTotal is the pre-discount total; collapse it to netTotal when the
     # discount is not shown so ETA receives salesTotal == netTotal (no discount).
-    if SHOW_DISCOUNT and base_list_rate:
+    free = _free_row_list_rates(_item_data)
+    if free:
+        # list price x qty regardless of SHOW_DISCOUNT: net stays 0, so the discount is 100%
+        _sales_total = free[0] * qty
+    elif SHOW_DISCOUNT and base_list_rate:
         _sales_total = base_list_rate * qty
     else:
         _sales_total = _net_total
@@ -619,6 +717,10 @@ def _get_item_unit_value(_item_data: Dict):
     # When the discount is not shown, ignore the price list rate so amountEGP
     # falls back to the net rate (the actual sale price, no discount declared).
     base_list_rate = (_item_data.get("base_price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0
+    free = _free_row_list_rates(_item_data)
+    free_rate = 0.0
+    if free:
+        base_list_rate, free_rate = free
 
     if INVOICE_RAW_DATA.get("currency") == "EGP":
         return Value(
@@ -629,7 +731,7 @@ def _get_item_unit_value(_item_data: Dict):
     else:
         currency_sold = INVOICE_RAW_DATA.get("currency")
         currency_exchange_rate = _exchange_rate = INVOICE_RAW_DATA.get("conversion_rate")
-        list_rate = (_item_data.get("price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0
+        list_rate = free_rate or ((_item_data.get("price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0)
         amount_egp = base_list_rate if base_list_rate else (_item_data.get("net_rate") * (_exchange_rate or 1))
         amount_sold = list_rate if list_rate else _item_data.get("rate")
 
@@ -663,12 +765,36 @@ def _get_item_data(_item_data: Dict):
     )
     unit_value = _get_item_unit_value(_item_data)
     sales_total, net_total = _get_sales_and_net_totals(_item_data)
-    taxable_items = _get_item_taxable_items(_item_data, net_total)
-    item_total = _get_item_total(net_total, taxable_items)
+    # A credit note's rows are negative; ETA carries positive amounts (document type C), so the line
+    # goes out exactly like the sale's. Compare the discount on positive values (it would never be > 0).
+    sales_total, net_total = abs(sales_total), abs(net_total)
     discount_amt = eta_round(sales_total - net_total)
-    if SHOW_DISCOUNT and discount_amt > 0:
-        discount_rate = round(discount_amt / sales_total * 100, 5)
-        item_discount = [Discount(rate=discount_rate, amount=discount_amt)]
+    shown = (SHOW_DISCOUNT or _item_data.get("is_free_item")) and discount_amt > 0
+    line = apply_line_hooks(
+        INVOICE_RAW_DATA,
+        _item_data,
+        {
+            "unit_value": unit_value.amountEGP,
+            "sales_total": sales_total,
+            "net_total": net_total,
+            "discount_rate": round(discount_amt / sales_total * 100, 5) if shown else 0.0,
+            "discount_amount": discount_amt if shown else 0.0,
+            "items_discount": 0.0,
+            "vat_rate": _item_vat_rate(_item_data),
+        },
+    )
+    if line["unit_value"] != unit_value.amountEGP:
+        changes = {"amountEGP": line["unit_value"]}
+        if unit_value.amountSold is not None and unit_value.currencyExchangeRate:
+            # sold x rate must keep equalling EGP
+            changes["amountSold"] = line["unit_value"] / unit_value.currencyExchangeRate
+        unit_value = Value(**{**unit_value.dict(exclude_none=True), **changes})
+    sales_total, net_total = line["sales_total"], line["net_total"]
+    # taxes follow the final net total (a hook may have changed it)
+    taxable_items = _get_item_taxable_items(_item_data, net_total)
+    item_total = eta_round(_get_item_total(net_total, taxable_items) - line["items_discount"])
+    if line["discount_amount"] > 0:
+        item_discount = [Discount(rate=line["discount_rate"], amount=line["discount_amount"])]
     else:
         item_discount = None
 
@@ -685,6 +811,7 @@ def _get_item_data(_item_data: Dict):
         "eta_taxable_items": taxable_items,
         "total": item_total,
         "discount": item_discount,
+        "items_discount": line["items_discount"],
     }
 
 
@@ -708,7 +835,7 @@ def get_invoice_lines():
                 taxableItems=item_data.get("eta_taxable_items"),
                 valueDifference=0.0,
                 totalTaxableFees=0.0,
-                itemsDiscount=0.0,
+                itemsDiscount=item_data.get("items_discount"),
             )
         )
     return invoice_lines
@@ -719,21 +846,19 @@ def calculate_total_discount_amount(_invoice_lines):
     return sum([sum([d.amount for d in discount]) for discount in invoice_discounts_list if discount])
 
 
-def get_net_total_amount():
-    is_foreign_currency = INVOICE_RAW_DATA.get("conversion_rate") or INVOICE_RAW_DATA.get("_foreign_company_currency")
+def calculate_total_items_discount_amount(_invoice_lines):
+    """The sum of the lines' itemsDiscount (not the commercial discounts)."""
+    return sum(line.itemsDiscount or 0.0 for line in _invoice_lines)
 
-    _base_total = INVOICE_RAW_DATA.get("base_total")
-    _net_total = INVOICE_RAW_DATA.get("net_total")
-    _base_grand_total = INVOICE_RAW_DATA.get("base_grand_total")
-    _exchange_rate = INVOICE_RAW_DATA.get("conversion_rate") or INVOICE_RAW_DATA.get("_exchange_rate") or 1
 
+def get_net_total_amount(_invoice_lines):
+    """(netAmount, legacy total). netAmount is the sum of the lines' netTotal, so a document
+    discount carried by the lines can never make the totals disagree."""
+    _net_amount = eta_round(sum(line.netTotal for line in _invoice_lines))
     if INVOICE_RAW_DATA.get("currency") == "EGP":
-        _net_amount = _net_total * _exchange_rate
-        _total_amount = _base_grand_total
+        _total_amount = INVOICE_RAW_DATA.get("base_grand_total")
     else:
-        _net_amount = _base_total
-        _total_amount = _base_total 
-
+        _total_amount = INVOICE_RAW_DATA.get("base_total")
     return _net_amount, _total_amount
 
 
@@ -771,7 +896,10 @@ def validate_mandatory_fields(cls, values):
         if isinstance(value, str):
             value = value.strip()
 
-        if field_name in required_fields and not value:
+        # 0 and 0.0 are values (a free item has a zero net total); only None,
+        # blank strings and empty lists/dicts are missing.
+        is_missing = value is None or (not value and not isinstance(value, (int, float)))
+        if field_name in required_fields and is_missing:
             error_fields.append(f"Field '{field_name}' is required")
 
     if error_fields:

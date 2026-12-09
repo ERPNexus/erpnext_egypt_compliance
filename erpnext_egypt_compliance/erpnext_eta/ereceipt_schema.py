@@ -10,6 +10,9 @@ import frappe.utils
 import pytz
 from pydantic import BaseModel, Field, conint, validator
 
+from frappe.utils import flt
+
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
     eta_datetime_issued_format,
     get_company_eta_connector,
@@ -159,6 +162,12 @@ class SingleItemData(BaseModel):
     # valueDifference: Optional[float] = Field(
     #     default=0, description="Value difference when selling goods already taxed."
     # )
+    @validator('quantity')
+    def quantity_must_not_be_zero(cls, value):
+        if value == 0:
+            raise ValueError("quantity must be larger than 0")
+        return value
+
     @validator('netSale', 'quantity', 'unitPrice', 'totalSale', 'total', pre=True, always=True)
     def round_float_values(cls, value):
         return frappe.utils.flt(value, 5)
@@ -419,9 +428,17 @@ def download_eta_ereceipt_json(docname, file_content):
     frappe.local.response.type = "download"
 
 
+def notify_return_not_sent() -> None:
+    """Return receipts (type r + reference to the original receipt UUID) are not built yet."""
+    frappe.msgprint(_("Return receipts are not sent to ETA yet"), alert=True, indicator="orange")
+
+
 @frappe.whitelist()
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
+    if frappe.db.get_value(doctype, docname, "is_return"):
+        notify_return_not_sent()
+        return
     try:
         ereceipt = build_erceipt_json(docname, doctype)
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
@@ -534,7 +551,8 @@ def _calculate_item_total(_item: dict, _net_sale: float, _taxable_items: List[Si
 
 
 def _get_tax_amount(item_tax_detail: float, net_rate: float, qty: float, _exchange_rate: float) -> float:
-    return _eta_round(item_tax_detail * net_rate * qty * _exchange_rate)
+    # Returns carry negative quantities; ETA wants positive amounts (the e-invoice does the same via _abs_values).
+    return _eta_round(abs(item_tax_detail * net_rate * qty * _exchange_rate))
 
 
 def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
@@ -547,6 +565,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
             items_tax_detail_list = ItemWiseTaxDetails(data=item_wise_tax_detail_asjson)
 
             item_tax_detail = items_tax_detail_list.data.get(_item.get("item_code"))
+            if not item_tax_detail:
+                continue
             amount = _get_tax_amount(
                 (item_tax_detail[0] / 100),
                 _item.get("net_rate"),
@@ -577,9 +597,34 @@ def _eta_round(_value: float, decimal: int = 2) -> float:
     return round(_value, precision)
 
 
+def _free_row_list_rate(_item: dict) -> float:
+    """A free row's list price in company currency, or 0.0 for a paid row.
+
+    A promotion gift must be declared at its LIST price with the whole value discounted, the
+    way the e-invoice path already does it (einvoice_schema._free_row_list_rates). ERPNext
+    zeroes a free row's net_rate, net_amount and price_list_rate, so a receipt built straight
+    from the row declared unitPrice 0 -- goods given away worth nothing to the tax authority.
+    A row that still carries a list price keeps it; otherwise it comes from Item Price. With no
+    price anywhere we declare 0 rather than invent a value."""
+    if not _item.get("is_free_item"):
+        return 0.0
+    egp = flt(_item.get("base_price_list_rate"))
+    if egp:
+        return egp
+    return flt(
+        item_list_rate(
+            _item,
+            POS_INVOICE_RAW_DATA.get("selling_price_list"),
+            customer=POS_INVOICE_RAW_DATA.get("customer"),
+            on_date=POS_INVOICE_RAW_DATA.get("posting_date"),
+        )
+    )
+
+
 def _get_unit_price(_item: dict) -> float:
     """Get the unit price of an item."""
-    unit_price = _item.get("net_rate") * (_item.get("_exchange_rate") or 1)
+    rate = _free_row_list_rate(_item) or _item.get("net_rate")
+    unit_price = rate * (_item.get("_exchange_rate") or 1)
     return _eta_round(unit_price)
 
 
@@ -587,15 +632,19 @@ def _get_item_metrics(_item: dict) -> Dict:
     unit_price = _get_unit_price(_item)
     exchange_rate = _item.get("_exchange_rate") or 1
 
-    net_sale = _item.get("net_amount")
-    total_sale = net_sale + _item.get("discount_amount")
-
-    # TODO: Hardcoded
-    tax_rate = (_item.get("tax_rate") or 14) / 100
-    item_tax_amount = net_sale * tax_rate
-    item_total = _eta_round(net_sale + item_tax_amount)
+    net_sale = abs(_item.get("net_amount") or 0)
+    # ERPNext's item discount_amount is per unit.
+    # A free row has no net and no per-unit discount, so its whole list value is the discount:
+    # totalSale carries it and netSale stays 0, which is what the e-invoice declares too.
+    per_unit = _free_row_list_rate(_item) or abs(_item.get("discount_amount") or 0)
+    total_sale = net_sale + per_unit * abs(_item.get("qty") or 0)
 
     taxable_items = _get_taxable_items(_item)
+    if taxable_items:
+        item_total = _eta_round(net_sale + sum(tax.amount for tax in taxable_items))
+    else:
+        # No tax rows: the row's own rate if it has one, otherwise no tax.
+        item_total = _eta_round(net_sale * (1 + (_item.get("tax_rate") or 0) / 100))
 
     item_unit_type = frappe.get_value("UOM", _item.get("uom"), "eta_uom") or frappe.get_value(
         "ETA Settings", "ETA Settings", "eta_uom"
@@ -627,7 +676,7 @@ def get_pos_receipt_item_data() -> List[SingleItemData]:
                 internalCode=item.get("item_code"),
                 description=item.get("item_name"),
                 itemType=item.get("eta_code_type", "EGS"),
-                quantity=item.get("qty"),
+                quantity=abs(item.get("qty") or 0),
                 itemCode=item_metrics.get("item_code"),
                 unitType=item_metrics.get("item_unit_type"),
                 unitPrice=item_metrics.get("unit_price"),
