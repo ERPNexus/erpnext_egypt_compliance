@@ -670,7 +670,13 @@ def get_extra_discount_amount() -> float:
     base = INVOICE_RAW_DATA.get("base_discount_amount")
     if base is None:
         base = (INVOICE_RAW_DATA.get("discount_amount") or 0.0) * (INVOICE_RAW_DATA.get("conversion_rate") or 1)
-    return eta_round(base)
+    # abs(): ERPNext negates the document discount on a return
+    # (sales_and_purchase_return.py: `doc.discount_amount = -1 * source.discount_amount`), and the
+    # document total is `sum(line.total) - extraDiscountAmount`, so a raw negative ADDED the
+    # discount. A credit note of 2280 with a 228 discount declared 2508 instead of 2052, and
+    # _abs_values then hid the sign so the document still looked plausible. ETA credit notes carry
+    # positive amounts, exactly as the lines already do.
+    return abs(eta_round(base))
 
 
 def _get_sales_and_net_totals(_item_data: Dict):

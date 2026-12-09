@@ -632,6 +632,22 @@ def test_grand_total_discount_is_extra_discount_after_tax(monkeypatch):
     assert doc["netAmount"] == 2000.0
 
 
+def test_grand_total_discount_on_a_credit_note_reduces_the_total(monkeypatch):
+    """A credit note's Grand Total discount must come OFF the total, as on the sale.
+
+    ERPNext negates the document discount on a return (sales_and_purchase_return.py:
+    `doc.discount_amount = -1 * source.discount_amount`), and the document total is
+    built as `sum(line.total) - extra_discount_amount`. Passing the raw negative through
+    therefore ADDED the discount: a credit note of 900 net with a 50 discount declared
+    totalAmount 1076 instead of 976, overstating the credit by twice the discount, and
+    _abs_values then hid the negative sign so the document looked plausible.
+    """
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_return": 1,
+                                     "discount_amount": -228.0, "base_discount_amount": -228.0})
+    assert doc["extraDiscountAmount"] == 228.0
+    assert doc["totalAmount"] == sum(l["total"] for l in doc["invoiceLines"]) - 228.0 == 2052.0
+
+
 def test_grand_total_discount_falls_back_to_discount_amount_times_rate(monkeypatch):
     doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 2.0,
                                      "conversion_rate": 50.0, "base_discount_amount": None})
