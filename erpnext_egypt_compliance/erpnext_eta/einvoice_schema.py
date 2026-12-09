@@ -688,10 +688,72 @@ def _get_item_data(_item_data: Dict):
     }
 
 
+def _apply_line_hooks(hooks, item: Dict, item_data: Dict) -> Dict:
+    """Let an app override one line's ETA amounts via the `eta_invoice_line` hook.
+
+    A hook is called with (invoice, item, line) and answers either None, to leave the line as
+    this app built it, or the amounts it wants: unit_value, sales_total, net_total,
+    discount_rate, discount_amount, items_discount (all EGP). The first non-None answer wins.
+    It is the hook's own job to decide whether it applies to the row at all, so a company that
+    does not use the hook's feature is untouched.
+
+    ponytail: only amountEGP of unitValue is replaced. On a non-EGP invoice amountSold and
+    currencyExchangeRate are left as this app built them, so an overridden row can go out with
+    amountEGP != amountSold * currencyExchangeRate. EGP invoices, which is what the promotions
+    feature serves, are unaffected.
+    """
+    unit_value = item_data.get("unit_value")
+    line = {
+        "unit_value": unit_value.amountEGP if unit_value else 0.0,
+        "net_total": item_data.get("net_total") or 0.0,
+        "vat_rate": next(
+            (tax.rate for tax in item_data.get("eta_taxable_items") or [] if tax.taxType == "T1"),
+            0.0,
+        ),
+    }
+    for hook in hooks:
+        override = frappe.get_attr(hook)(INVOICE_RAW_DATA, item, line)
+        if not override:
+            continue
+
+        net_total = override.get("net_total")
+        items_discount = override.get("items_discount") or 0.0
+        # the tax base moved (option 2 charges VAT on the full list value): recompute the taxes
+        taxable_items = _get_item_taxable_items(item, net_total)
+        discount_amount = override.get("discount_amount") or 0.0
+        item_data = {
+            **item_data,
+            # exclude_none: an EGP invoice leaves amountSold/currencyExchangeRate unset, and
+            # Value does not accept None for either
+            "unit_value": Value(
+                **{
+                    **unit_value.dict(exclude_none=True),
+                    "amountEGP": override.get("unit_value"),
+                }
+            ),
+            "sales_total": override.get("sales_total"),
+            "net_total": net_total,
+            "eta_taxable_items": taxable_items,
+            # _get_item_total does not know about itemsDiscount, which ETA takes off after tax
+            "total": _get_item_total(net_total, taxable_items) - items_discount,
+            "discount": [
+                Discount(rate=override.get("discount_rate") or 0.0, amount=discount_amount)
+            ]
+            if discount_amount > 0
+            else None,
+            "items_discount": items_discount,
+        }
+        break
+    return item_data
+
+
 def get_invoice_lines():
     invoice_lines = []
+    line_hooks = frappe.get_hooks("eta_invoice_line")
     for item in INVOICE_RAW_DATA.get("items"):
         item_data = _get_item_data(item)
+        if line_hooks:
+            item_data = _apply_line_hooks(line_hooks, item, item_data)
         invoice_lines.append(
             InvoiceLine(
                 description=item_data.get("description"),
@@ -708,7 +770,7 @@ def get_invoice_lines():
                 taxableItems=item_data.get("eta_taxable_items"),
                 valueDifference=0.0,
                 totalTaxableFees=0.0,
-                itemsDiscount=0.0,
+                itemsDiscount=item_data.get("items_discount") or 0.0,
             )
         )
     return invoice_lines

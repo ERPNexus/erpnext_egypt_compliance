@@ -588,7 +588,12 @@ def _get_item_metrics(_item: dict) -> Dict:
     exchange_rate = _item.get("_exchange_rate") or 1
 
     net_sale = _item.get("net_amount")
-    total_sale = net_sale + _item.get("discount_amount")
+    # ERPNext's item `discount_amount` is PER UNIT -- taxes_and_totals.py sets it to
+    # `price_list_rate - rate`, a difference of two RATES. Adding it once understated
+    # the line's pre-discount value by (qty - 1) x the per-unit discount, so a qty-10
+    # line at 10% off 100 declared 910 to the tax authority instead of 1000.
+    qty = frappe.utils.flt(_item.get("qty")) or 1
+    total_sale = net_sale + frappe.utils.flt(_item.get("discount_amount")) * qty
 
     # TODO: Hardcoded
     tax_rate = (_item.get("tax_rate") or 14) / 100
@@ -617,11 +622,57 @@ def _get_item_metrics(_item: dict) -> Dict:
     }
 
 
+def _apply_line_hooks(hooks, item: dict, metrics: Dict) -> Dict:
+    """Let an app restate one e-receipt line's amounts via the `eta_invoice_line` hook.
+
+    A hook is called with (invoice, item, line) and answers either None, to leave the
+    line as this app built it, or the amounts it wants (unit_value, sales_total,
+    net_total, items_discount, all in the receipt's currency). The first non-None answer
+    wins, and deciding whether it applies to the row at all is the hook's own job, so a
+    company that does not use it is untouched.
+
+    Why this exists: a FREE promotion row has net_rate 0, so unit_price came out 0 and
+    ETA rejects a zero unit value -- a receipt carrying a free row could not be sent at
+    all. The hook knows the row's list price (ERPNext resets price_list_rate to 0 on a
+    free row, so it must be read from Item Price) and declares the giveaway as a 100%
+    discount off that price, which is what the e-invoice side already does.
+
+    Deliberately no try/except: swallowing an error here would send unrestated
+    promotion amounts to the tax authority.
+    """
+    line = {
+        "unit_value": metrics.get("unit_price") or 0.0,
+        "net_total": metrics.get("net_sale") or 0.0,
+        "vat_rate": frappe.utils.flt(item.get("tax_rate") or 14),
+    }
+    for hook in hooks:
+        override = frappe.get_attr(hook)(POS_INVOICE_RAW_DATA, item, line)
+        if not override:
+            continue
+        net_sale = frappe.utils.flt(override.get("net_total"))
+        tax_rate = (frappe.utils.flt(item.get("tax_rate")) or 14) / 100
+        return {
+            **metrics,
+            "unit_price": _eta_round(frappe.utils.flt(override.get("unit_value"))),
+            "net_sale": net_sale,
+            "total_sale": frappe.utils.flt(override.get("sales_total")),
+            "taxable_items": _get_taxable_items({**item, "net_amount": net_sale}),
+            # itemsDiscount is taken off AFTER tax, as on the e-invoice side
+            "item_total": _eta_round(
+                net_sale + net_sale * tax_rate - frappe.utils.flt(override.get("items_discount"))
+            ),
+        }
+    return metrics
+
+
 def get_pos_receipt_item_data() -> List[SingleItemData]:
     """Get the POS E-Receipt ItemData."""
     item_data = []
+    line_hooks = frappe.get_hooks("eta_invoice_line")
     for item in POS_INVOICE_RAW_DATA.get("items"):
         item_metrics = _get_item_metrics(item)
+        if line_hooks:
+            item_metrics = _apply_line_hooks(line_hooks, item, item_metrics)
         item_data.append(
             SingleItemData(
                 internalCode=item.get("item_code"),
