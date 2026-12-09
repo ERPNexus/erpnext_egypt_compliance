@@ -10,6 +10,9 @@ import frappe.utils
 import pytz
 from pydantic import BaseModel, Field, conint, validator
 
+from frappe.utils import flt
+
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
     eta_datetime_issued_format,
     get_company_eta_connector,
@@ -594,9 +597,34 @@ def _eta_round(_value: float, decimal: int = 2) -> float:
     return round(_value, precision)
 
 
+def _free_row_list_rate(_item: dict) -> float:
+    """A free row's list price in company currency, or 0.0 for a paid row.
+
+    A promotion gift must be declared at its LIST price with the whole value discounted, the
+    way the e-invoice path already does it (einvoice_schema._free_row_list_rates). ERPNext
+    zeroes a free row's net_rate, net_amount and price_list_rate, so a receipt built straight
+    from the row declared unitPrice 0 -- goods given away worth nothing to the tax authority.
+    A row that still carries a list price keeps it; otherwise it comes from Item Price. With no
+    price anywhere we declare 0 rather than invent a value."""
+    if not _item.get("is_free_item"):
+        return 0.0
+    egp = flt(_item.get("base_price_list_rate"))
+    if egp:
+        return egp
+    return flt(
+        item_list_rate(
+            _item,
+            POS_INVOICE_RAW_DATA.get("selling_price_list"),
+            customer=POS_INVOICE_RAW_DATA.get("customer"),
+            on_date=POS_INVOICE_RAW_DATA.get("posting_date"),
+        )
+    )
+
+
 def _get_unit_price(_item: dict) -> float:
     """Get the unit price of an item."""
-    unit_price = _item.get("net_rate") * (_item.get("_exchange_rate") or 1)
+    rate = _free_row_list_rate(_item) or _item.get("net_rate")
+    unit_price = rate * (_item.get("_exchange_rate") or 1)
     return _eta_round(unit_price)
 
 
@@ -606,7 +634,10 @@ def _get_item_metrics(_item: dict) -> Dict:
 
     net_sale = abs(_item.get("net_amount") or 0)
     # ERPNext's item discount_amount is per unit.
-    total_sale = net_sale + abs(_item.get("discount_amount") or 0) * abs(_item.get("qty") or 0)
+    # A free row has no net and no per-unit discount, so its whole list value is the discount:
+    # totalSale carries it and netSale stays 0, which is what the e-invoice declares too.
+    per_unit = _free_row_list_rate(_item) or abs(_item.get("discount_amount") or 0)
+    total_sale = net_sale + per_unit * abs(_item.get("qty") or 0)
 
     taxable_items = _get_taxable_items(_item)
     if taxable_items:
