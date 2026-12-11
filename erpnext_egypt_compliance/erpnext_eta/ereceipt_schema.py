@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field, conint, validator
 
 from frappe.utils import flt
 
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
     eta_datetime_issued_format,
     get_company_eta_connector,
@@ -666,11 +666,56 @@ def _get_item_metrics(_item: dict) -> Dict:
     }
 
 
+def _apply_receipt_line_hooks(_item: dict, metrics: Dict) -> Dict:
+    """Let an app restate one receipt line through the `eta_invoice_line` hook, as the e-invoice
+    does (line_hooks.apply_line_hooks). Without it a promotion app's choices (the D11
+    items_discount / absorb_vat options) never reached a POS receipt.
+
+    The hook sees this line in EGP (unit_value, sales_total, net_total, discount, vat_rate). When
+    it changes nothing the metrics come back untouched. When it does, the taxes follow the new
+    net total and itemsDiscount comes off after tax, as on the e-invoice side."""
+    if not frappe.get_hooks("eta_invoice_line"):
+        return metrics
+    sales, net = metrics["total_sale"], metrics["net_sale"]
+    discount = flt(sales - net, 5)
+    line = {
+        "unit_value": metrics["unit_price"],
+        "sales_total": sales,
+        "net_total": net,
+        "discount_rate": round(discount / sales * 100, 5) if sales and discount > 0 else 0.0,
+        "discount_amount": discount if discount > 0 else 0.0,
+        "items_discount": 0.0,
+    }
+    t1 = next((t.rate for t in metrics["taxable_items"] if t.taxType == "T1"), None)
+    vat_rate = flt(t1 if t1 is not None else _item.get("tax_rate"))
+    out = apply_line_hooks(POS_INVOICE_RAW_DATA, _item, {**line, "vat_rate": vat_rate})
+    if all(out[k] == v for k, v in line.items()):
+        return metrics
+
+    net = abs(flt(out["net_total"]))
+    qty = abs(flt(_item.get("qty")))
+    exchange_rate = metrics["exchange_rate"]
+    # _get_taxable_items works from net_rate (receipt currency); the hook's net total is EGP
+    taxable_items = _get_taxable_items({**_item, "net_rate": net / qty / exchange_rate if qty else 0})
+    if taxable_items:
+        item_total = net + sum(tax.amount for tax in taxable_items)
+    else:
+        item_total = net * (1 + vat_rate / 100)
+    return {
+        **metrics,
+        "unit_price": _eta_round(flt(out["unit_value"])),
+        "net_sale": net,
+        "total_sale": abs(flt(out["sales_total"])),
+        "taxable_items": taxable_items,
+        "item_total": _eta_round(item_total - flt(out["items_discount"])),
+    }
+
+
 def get_pos_receipt_item_data() -> List[SingleItemData]:
     """Get the POS E-Receipt ItemData."""
     item_data = []
     for item in POS_INVOICE_RAW_DATA.get("items"):
-        item_metrics = _get_item_metrics(item)
+        item_metrics = _apply_receipt_line_hooks(item, _get_item_metrics(item))
         item_data.append(
             SingleItemData(
                 internalCode=item.get("item_code"),

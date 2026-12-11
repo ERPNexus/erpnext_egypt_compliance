@@ -6,6 +6,27 @@ import pytest
 from erpnext_egypt_compliance.erpnext_eta import ereceipt_schema
 
 
+_real_get_hooks, _real_get_attr = frappe.get_hooks, frappe.get_attr
+
+
+@pytest.fixture(autouse=True)
+def _no_installed_line_hook(monkeypatch):
+    """An installed app (MODAR) registers `eta_invoice_line`; these unit tests pin this app's own lines."""
+    _line_hooks(monkeypatch, [])
+
+
+def _line_hooks(monkeypatch, fns):
+    paths = [f"fake.hook{i}" for i in range(len(fns))]
+    monkeypatch.setattr(
+        frappe,
+        "get_hooks",
+        lambda hook=None, *a, **k: paths if hook == "eta_invoice_line" else _real_get_hooks(hook, *a, **k),
+    )
+    monkeypatch.setattr(
+        frappe, "get_attr", lambda path: fns[paths.index(path)] if path in paths else _real_get_attr(path)
+    )
+
+
 def _row(**kw):
     row = frappe._dict(
         item_code="X", item_name="X", qty=10, net_rate=95, net_amount=950, discount_amount=5, uom="Nos"
@@ -166,3 +187,65 @@ def test_a_free_row_with_no_price_anywhere_is_not_guessed(monkeypatch):
     monkeypatch.setattr(ereceipt_schema, "item_list_rate", lambda *a, **k: 0.0)
     m = ereceipt_schema._get_item_metrics(row)
     assert m["unit_price"] == 0
+
+
+# --- eta_invoice_line hook on the receipt (van) path -------------------------------------------
+# The e-invoice already lets an app restate a line; a POS receipt now does the same, so a
+# promotion's D11 option reaches a van sale too.
+
+
+def test_no_hook_leaves_the_receipt_line_as_built(monkeypatch):
+    row = _row()
+    _setup(monkeypatch, [row], 14)
+    (line,) = ereceipt_schema.get_pos_receipt_item_data()
+    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (95, 950, 1000, 1083)
+
+
+def test_hook_answering_none_leaves_the_line(monkeypatch):
+    row = _row()
+    _setup(monkeypatch, [row], 14)
+    _line_hooks(monkeypatch, [lambda invoice, item, line: None])
+    (line,) = ereceipt_schema.get_pos_receipt_item_data()
+    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (95, 950, 1000, 1083)
+
+
+def test_hook_sees_the_line_in_egp_with_the_t1_rate(monkeypatch):
+    row = _row()
+    _setup(monkeypatch, [row], 14)
+    seen = []
+    _line_hooks(monkeypatch, [lambda invoice, item, line: seen.append(line)])
+    ereceipt_schema.get_pos_receipt_item_data()
+    assert seen == [
+        {
+            "unit_value": 95,
+            "sales_total": 1000,
+            "net_total": 950,
+            "discount_rate": 5.0,
+            "discount_amount": 50.0,
+            "items_discount": 0.0,
+            "vat_rate": 14,
+        }
+    ]
+
+
+def test_hook_restates_the_line_and_the_tax_follows_the_net(monkeypatch):
+    """Option 2 on a paid row: VAT on the full list value, the promotion after tax."""
+    row = _row()
+    _setup(monkeypatch, [row], 14)
+    _line_hooks(
+        monkeypatch,
+        [
+            lambda invoice, item, line: {
+                "unit_value": 100,
+                "sales_total": 1000,
+                "net_total": 1000,
+                "discount_rate": 0,
+                "discount_amount": 0,
+                "items_discount": 50,
+            }
+        ],
+    )
+    (line,) = ereceipt_schema.get_pos_receipt_item_data()
+    assert (line.unitPrice, line.netSale, line.totalSale) == (100, 1000, 1000)
+    assert line.taxableItems[0].amount == 140, "14% of the restated net, not of 950"
+    assert line.total == 1090, "1000 + 140 tax - 50 itemsDiscount"
