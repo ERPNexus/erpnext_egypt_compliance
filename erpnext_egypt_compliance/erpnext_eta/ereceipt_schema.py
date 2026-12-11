@@ -206,7 +206,11 @@ class ReceiptBuyer(BaseModel):
             )
             return customer_tax_id
         
-        if values.get("type") == "P" and POS_INVOICE_RAW_DATA.get('grand_total') >= 150000:
+        # ETA's threshold is 150000 EGP of the receipt's totalAmount, which is declared in EGP
+        grand_total_egp = flt(POS_INVOICE_RAW_DATA.get("base_grand_total")) or flt(
+            POS_INVOICE_RAW_DATA.get("grand_total")
+        ) * _conversion_rate()
+        if values.get("type") == "P" and grand_total_egp >= 150000:
             if not customer_tax_id or len(str(customer_tax_id)) != 14:
                 frappe.throw(
                     _("Customer {0} must have a valid Tax ID (14 digits) for e-receipts with grand total equal or above 150,000 EGP.").format(customer),
@@ -621,11 +625,13 @@ def _line_amounts(_item: dict, unit_price: float, net_sale: float, items_discoun
     """One receipt line that adds up per ETA (sdk.invoicing.eta.gov.eg/main-calculations):
     rule 11 totalSale = quantity x unitPrice, rule 13 netSale = totalSale - commercial discounts,
     rule 17 total = netSale + taxes - item discounts. All EGP. The commercial discount is what is
-    left between the two, never below 0 (rule 8); a cent of rounding stays inside ETA's +-0.5."""
+    left between the two; under a cent it is unitPrice rounding (net 200 / 3), not a discount, so
+    none is declared (and never below 0, rule 8). That gap stays inside ETA's +-0.5."""
     qty = abs(flt(_item.get("qty")))
     unit_price = flt(unit_price, 5)
     total_sale = flt(qty * unit_price, 5)
     net_sale = flt(net_sale, 5)
+    commercial = flt(total_sale - net_sale, 5)
     if taxable_items:
         item_total = net_sale + sum(tax.amount for tax in taxable_items)
     else:
@@ -635,7 +641,7 @@ def _line_amounts(_item: dict, unit_price: float, net_sale: float, items_discoun
         "unit_price": unit_price,
         "total_sale": total_sale,
         "net_sale": net_sale,
-        "commercial_discount": max(flt(total_sale - net_sale, 5), 0.0),
+        "commercial_discount": commercial if commercial >= 0.01 else 0.0,
         "items_discount": flt(items_discount, 5),
         "taxable_items": taxable_items,
         "item_total": _eta_round(item_total - flt(items_discount), 5),

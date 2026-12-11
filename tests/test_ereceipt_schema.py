@@ -409,3 +409,50 @@ def test_usd_receipt_header_is_in_egp(monkeypatch):
     _usd(monkeypatch, [_row()], name="POS-1", posting_date=datetime.date(2026, 12, 1),
          posting_time=datetime.timedelta(hours=10))  # fmt: skip
     assert ereceipt_schema.get_pos_ereceipt_header().currency == "EGP"
+
+
+def test_exact_row_with_a_repeating_unit_price_declares_no_discount(monkeypatch):
+    """net 200 for 3: unitPrice 66.66667 makes totalSale 200.00001; that is rounding, not a discount."""
+    _setup(monkeypatch, [_row(qty=3, net_rate=66.67, net_amount=200, discount_amount=0)], 14)
+    lines, totals = _receipt()
+    assert "commercialDiscountData" not in lines[0].model_dump(exclude_none=True)
+    assert "totalCommercialDiscount" not in totals
+    assert _broken_rules(lines, totals) == []
+
+
+def test_usd_receipt_buyer_id_threshold_is_in_egp(monkeypatch):
+    """ETA's 150000 EGP national-ID threshold: 4000 USD x 50 is 200000 EGP."""
+    _usd(monkeypatch, [_row()], customer="C", grand_total=4000, base_grand_total=200000)
+    monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: "")
+    with pytest.raises(frappe.ValidationError):
+        ereceipt_schema.ReceiptBuyer(type="P", id="", name="C")
+
+
+def test_built_receipt_sends_the_discount_totals_and_hashes_what_it_sends(monkeypatch):
+    """The whole build_erceipt_json (master data stubbed): one discounted row, one D11 option 2 row."""
+    import datetime
+
+    rows = [_row(), _row(item_code="Y", item_name="Y")]
+    _setup(monkeypatch, rows, 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(
+        name="POS-1", posting_date=datetime.date(2026, 12, 1), posting_time=datetime.timedelta(hours=10),
+        taxes=[frappe._dict(item_wise_tax_detail=json.dumps({"X": [14, 0], "Y": [14, 0]}))],
+    )  # fmt: skip
+    _line_hooks(monkeypatch, [lambda invoice, item, line: _option_two(invoice, item, line) if item.item_code == "Y" else None])
+    monkeypatch.setattr(ereceipt_schema, "set_global_raw_data", lambda *a: None)
+    monkeypatch.setattr(
+        ereceipt_schema, "get_pos_receipt_seller",
+        lambda: ereceipt_schema.ReceiptSeller.model_construct(rin="1", companyTradeName="S", branchCode="0", activityCode="1"),
+    )  # fmt: skip
+    monkeypatch.setattr(
+        ereceipt_schema, "get_pos_receipt_buyer", lambda: ereceipt_schema.ReceiptBuyer.model_construct(type="P", id="", name="B")
+    )
+    built = ereceipt_schema.build_erceipt_json("POS-1", "POS Invoice")
+    sent = built.model_dump(exclude_none=True)
+    (receipt,) = sent["receipts"]
+    assert "None" not in json.dumps(sent) and "null" not in json.dumps(sent)
+    assert (receipt["totalCommercialDiscount"], receipt["totalItemsDiscount"]) == (50, 50)
+    assert (receipt["netAmount"], receipt["totalAmount"]) == (1950, 1083 + 1090)
+    assert receipt["header"]["currency"] == "EGP"
+    unhashed = {**receipt, "header": {**receipt["header"], "uuid": ""}}  # hashed with an empty uuid
+    assert receipt["header"]["uuid"] == ereceipt_schema.validate_and_generate_uuid(unhashed)
