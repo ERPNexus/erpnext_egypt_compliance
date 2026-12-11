@@ -123,7 +123,8 @@ def test_normal_receipt_is_still_built_and_sent(monkeypatch):
     sent = []
 
     class Built:
-        def model_dump(self):
+        def model_dump(self, **kw):
+            assert kw == {"exclude_none": True}, "an unused optional field must not go out as null"
             return {"a": 1}
 
     class Sub:
@@ -177,7 +178,8 @@ def test_a_paid_row_is_untouched_by_the_free_row_path(monkeypatch):
     row = _row()
     _setup(monkeypatch, [row])
     m = ereceipt_schema._get_item_metrics(row)
-    assert (m["unit_price"], m["net_sale"], m["total_sale"]) == (95, 950, 1000)
+    # unitPrice is the pre-discount price: ETA rule 11, totalSale = quantity x unitPrice
+    assert (m["unit_price"], m["net_sale"], m["total_sale"]) == (100, 950, 1000)
 
 
 def test_a_free_row_with_no_price_anywhere_is_not_guessed(monkeypatch):
@@ -198,7 +200,7 @@ def test_no_hook_leaves_the_receipt_line_as_built(monkeypatch):
     row = _row()
     _setup(monkeypatch, [row], 14)
     (line,) = ereceipt_schema.get_pos_receipt_item_data()
-    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (95, 950, 1000, 1083)
+    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (100, 950, 1000, 1083)
 
 
 def test_hook_answering_none_leaves_the_line(monkeypatch):
@@ -206,7 +208,7 @@ def test_hook_answering_none_leaves_the_line(monkeypatch):
     _setup(monkeypatch, [row], 14)
     _line_hooks(monkeypatch, [lambda invoice, item, line: None])
     (line,) = ereceipt_schema.get_pos_receipt_item_data()
-    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (95, 950, 1000, 1083)
+    assert (line.unitPrice, line.netSale, line.totalSale, line.total) == (100, 950, 1000, 1083)
 
 
 def test_hook_sees_the_line_in_egp_with_the_t1_rate(monkeypatch):
@@ -217,7 +219,7 @@ def test_hook_sees_the_line_in_egp_with_the_t1_rate(monkeypatch):
     ereceipt_schema.get_pos_receipt_item_data()
     assert seen == [
         {
-            "unit_value": 95,
+            "unit_value": 100,
             "sales_total": 1000,
             "net_total": 950,
             "discount_rate": 5.0,
@@ -249,3 +251,161 @@ def test_hook_restates_the_line_and_the_tax_follows_the_net(monkeypatch):
     assert (line.unitPrice, line.netSale, line.totalSale) == (100, 1000, 1000)
     assert line.taxableItems[0].amount == 140, "14% of the restated net, not of 950"
     assert line.total == 1090, "1000 + 140 tax - 50 itemsDiscount"
+
+
+# --- the receipt declares its discounts (ETA receipt v1.2) --------------------------------------
+# sdk.invoicing.eta.gov.eg/main-calculations (receipt rules, +-0.5 tolerance; checked here at 0.01):
+# 11 totalSale = quantity x unitPrice; 13 netSale = totalSale - sum(commercialDiscountData.amount);
+# 42 T1 = rate x (netSale + ...); 17 total = netSale + taxes - sum(itemDiscountData.amount);
+# 23-27, 29 the receipt totals are the sums of the lines. 8/39 discount amounts >= 0.
+
+
+def _broken_rules(lines, totals):
+    off = lambda a, b: abs(a - b) > 0.01  # noqa: E731
+    bad = []
+    lines = [ln.model_dump(exclude_none=True) for ln in lines]
+    for d in lines:
+        commercial = [x["amount"] for x in d.get("commercialDiscountData", [])]
+        items = [x["amount"] for x in d.get("itemDiscountData", [])]
+        taxes = d.get("taxableItems") or []
+        if off(d["totalSale"], d["quantity"] * d["unitPrice"]):
+            bad.append(11)
+        if off(d["netSale"], d["totalSale"] - sum(commercial)):
+            bad.append(13)
+        if off(d["total"], d["netSale"] + sum(t["amount"] for t in taxes) - sum(items)):
+            bad.append(17)
+        if any(t["taxType"] == "T1" and off(t["amount"], t["rate"] / 100 * d["netSale"]) for t in taxes):
+            bad.append(42)
+        if any(a < 0 for a in commercial + items):
+            bad.append(8)
+    s = lambda f: sum(f(d) for d in lines)  # noqa: E731
+    if off(totals["totalSales"], s(lambda d: d["totalSale"])):
+        bad.append(23)
+    if off(totals.get("totalCommercialDiscount") or 0, s(lambda d: sum(x["amount"] for x in d.get("commercialDiscountData", [])))):
+        bad.append(24)
+    if off(totals["netAmount"], s(lambda d: d["netSale"])):
+        bad.append(25)
+    if off(totals.get("totalItemsDiscount") or 0, s(lambda d: sum(x["amount"] for x in d.get("itemDiscountData", [])))):
+        bad.append(27)
+    t1 = sum(t.amount for t in totals["taxTotals"] if t.taxType == "T1")
+    if off(t1, s(lambda d: sum(t["amount"] for t in d.get("taxableItems") or [] if t["taxType"] == "T1"))):
+        bad.append(26)
+    if off(totals["totalAmount"], s(lambda d: d["total"])):
+        bad.append(29)
+    return bad
+
+
+def _receipt():
+    lines = ereceipt_schema.get_pos_receipt_item_data()
+    return lines, ereceipt_schema._receipt_totals(lines)
+
+
+def test_discounted_row_declares_its_commercial_discount(monkeypatch):
+    _setup(monkeypatch, [_row()], 14)
+    lines, totals = _receipt()
+    d = lines[0].model_dump(exclude_none=True)
+    assert [x["amount"] for x in d["commercialDiscountData"]] == [50]
+    assert totals["totalCommercialDiscount"] == 50
+    assert _broken_rules(lines, totals) == []
+
+
+def test_free_row_declares_its_whole_value_as_commercial_discount(monkeypatch):
+    row = _row(is_free_item=1, net_rate=0, net_amount=0, discount_amount=0, base_price_list_rate=100)
+    _setup(monkeypatch, [row], 14)
+    lines, totals = _receipt()
+    d = lines[0].model_dump(exclude_none=True)
+    assert (d["unitPrice"], d["totalSale"], d["netSale"], d["total"]) == (100, 1000, 0, 0)
+    assert [x["amount"] for x in d["commercialDiscountData"]] == [1000]
+    assert _broken_rules(lines, totals) == []
+
+
+def test_undiscounted_row_sends_no_discount_field(monkeypatch):
+    """Optional fields stay out of the JSON (and the UUID hash) when there is nothing to declare."""
+    _setup(monkeypatch, [_row(net_rate=100, net_amount=1000, discount_amount=0)], 14)
+    lines, totals = _receipt()
+    d = lines[0].model_dump(exclude_none=True)
+    assert "commercialDiscountData" not in d and "itemDiscountData" not in d
+    assert "totalCommercialDiscount" not in totals and "totalItemsDiscount" not in totals
+    assert _broken_rules(lines, totals) == []
+
+
+def test_odd_price_row_still_adds_up(monkeypatch):
+    row = _row(qty=3, net_rate=30.33, net_amount=91, discount_amount=3)
+    _setup(monkeypatch, [row], 14)
+    lines, totals = _receipt()
+    assert _broken_rules(lines, totals) == []
+
+
+def _option_two(invoice, item, line):
+    """D11 option 2 on a paid row: no line discount, VAT on the list value, the promotion after tax."""
+    return {**line, "net_total": line["sales_total"], "discount_rate": 0, "discount_amount": 0,
+            "items_discount": line["discount_amount"]}  # fmt: skip
+
+
+def test_option_two_declares_the_items_discount(monkeypatch):
+    """Option 2 is carried by itemDiscountData (non-taxable items discount, rules 17 and 27):
+    netAmount and taxTotals stay on the full value, only the line total drops."""
+    _setup(monkeypatch, [_row()], 14)
+    _line_hooks(monkeypatch, [_option_two])
+    lines, totals = _receipt()
+    d = lines[0].model_dump(exclude_none=True)
+    assert "commercialDiscountData" not in d
+    assert [x["amount"] for x in d["itemDiscountData"]] == [50]
+    assert (d["netSale"], d["taxableItems"][0]["amount"], d["total"]) == (1000, 140, 1090)
+    assert (totals["netAmount"], totals["totalItemsDiscount"], totals["totalAmount"]) == (1000, 50, 1090)
+    assert _broken_rules(lines, totals) == []
+
+
+def test_option_one_hook_line_adds_up(monkeypatch):
+    _setup(monkeypatch, [_row()], 14)
+    _line_hooks(monkeypatch, [lambda invoice, item, line: {**line, "unit_value": 100.0}])
+    lines, totals = _receipt()
+    assert _broken_rules(lines, totals) == []
+
+
+# --- a foreign-currency receipt is declared in EGP, as the e-invoice declares its EGP amounts ---
+
+
+def _usd(monkeypatch, rows, **raw):
+    _setup(monkeypatch, rows, 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(currency="USD", conversion_rate=50, plc_conversion_rate=50, **raw)
+
+
+def test_usd_receipt_line_is_in_egp(monkeypatch):
+    # 10 x 2 USD list, 0.1 USD off per unit; 1 USD = 50 EGP
+    row = _row(net_rate=1.9, net_amount=19, discount_amount=0.1, price_list_rate=2, base_price_list_rate=100)
+    _usd(monkeypatch, [row])
+    lines, totals = _receipt()
+    d = lines[0].model_dump(exclude_none=True)
+    assert (d["unitPrice"], d["totalSale"], d["netSale"]) == (100, 1000, 950)
+    assert d["taxableItems"][0]["amount"] == 133
+    assert d["total"] == 1083
+    assert _broken_rules(lines, totals) == []
+
+
+def test_usd_receipt_hook_sees_egp_and_its_answer_stays_egp(monkeypatch):
+    row = _row(net_rate=1.9, net_amount=19, discount_amount=0.1, price_list_rate=2, base_price_list_rate=100)
+    _usd(monkeypatch, [row])
+    seen = []
+    _line_hooks(monkeypatch, [lambda invoice, item, line: seen.append(dict(line)) or _option_two(invoice, item, line)])
+    lines, totals = _receipt()
+    assert (seen[0]["unit_value"], seen[0]["sales_total"], seen[0]["net_total"]) == (100, 1000, 950)
+    d = lines[0].model_dump(exclude_none=True)
+    assert (d["netSale"], d["taxableItems"][0]["amount"], d["total"]) == (1000, 140, 1090)
+    assert _broken_rules(lines, totals) == []
+
+
+def test_usd_free_row_from_item_price_is_converted_to_egp(monkeypatch):
+    row = _row(is_free_item=1, net_rate=0, net_amount=0, discount_amount=0, base_price_list_rate=0)
+    _usd(monkeypatch, [row])
+    monkeypatch.setattr(ereceipt_schema, "item_list_rate", lambda *a, **k: 2.0)  # price list in USD
+    (line,) = ereceipt_schema.get_pos_receipt_item_data()
+    assert (line.unitPrice, line.totalSale, line.netSale) == (100, 1000, 0)
+
+
+def test_usd_receipt_header_is_in_egp(monkeypatch):
+    import datetime
+
+    _usd(monkeypatch, [_row()], name="POS-1", posting_date=datetime.date(2026, 12, 1),
+         posting_time=datetime.timedelta(hours=10))  # fmt: skip
+    assert ereceipt_schema.get_pos_ereceipt_header().currency == "EGP"
