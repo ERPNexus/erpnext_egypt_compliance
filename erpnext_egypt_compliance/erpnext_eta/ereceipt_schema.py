@@ -14,6 +14,7 @@ from frappe.utils import flt
 
 from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    check_invoice_permission,
     eta_datetime_issued_format,
     get_company_eta_connector,
 )
@@ -347,9 +348,9 @@ class ItemWiseTaxDetails(BaseModel):
     data : Dict[str, List[float]]
 
 
-@frappe.whitelist()
 def build_erceipt_json(docname: str, doctype: str):
-    """Entry point for creating the POS E-Receipt json."""
+    """Entry point for creating the POS E-Receipt json. Not an RPC: the download and submit RPCs
+    check the user's permission on the invoice, then build it."""
 
     # Set the global raw data: POS_INVOICE_RAW_DATA, COMPANY_DATA
     set_global_raw_data(docname, doctype)
@@ -399,6 +400,7 @@ def build_erceipt_json(docname: str, doctype: str):
 
 @frappe.whitelist()
 def download_ereceipt_json(docname, doctype):
+    check_invoice_permission(docname, "read", doctype)
     try:
         file_content = build_erceipt_json(docname, doctype)
         ereceipt_as_json = file_content.model_dump_json(exclude_none=True)
@@ -424,6 +426,7 @@ def notify_return_not_sent() -> None:
 @frappe.whitelist()
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
+    check_invoice_permission(docname, "write", doctype)
     if frappe.db.get_value(doctype, docname, "is_return"):
         notify_return_not_sent()
         return
@@ -441,9 +444,10 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
                     title=_("Submitting e-Receipt Failed"),)
         
 @frappe.whitelist()      
-def fetch_ereceipt_status(docname, raise_throw=True):
+def fetch_ereceipt_status(docname, raise_throw=True, doctype="POS Invoice"):
+    check_invoice_permission(docname, "read", doctype)
     try:
-        pos_profile = frappe.db.get_value("POS Invoice", docname, "pos_profile")
+        pos_profile = frappe.db.get_value(doctype, docname, "pos_profile")
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
         if connector:
             result = connector.get_receipt_submission(docname)

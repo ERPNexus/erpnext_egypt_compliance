@@ -8,7 +8,7 @@ from erpnext_egypt_compliance.erpnext_eta.legacy_einvoice import (
     get_eta_inv_datetime_diff )
 
 from erpnext_egypt_compliance.erpnext_eta.utils import (
-    download_eta_invoice_json, update_eta_docstatus
+    check_invoice_permission, download_eta_invoice_json, update_eta_docstatus
 )
 from erpnext_egypt_compliance.erpnext_eta.doctype.eta_log.einvoice_logging_utils import submit_einvoice_feedback_logger, submit_einvoice_background_logger
 from erpnext_egypt_compliance.erpnext_eta.utils import get_company_eta_connector
@@ -17,6 +17,7 @@ from frappe.utils import nowdate
 
 @frappe.whitelist()
 def download_eta_inv_json(docname):
+    check_invoice_permission(docname)
     try:
         file_content = get_invoice_asjson(docname)
 
@@ -26,6 +27,7 @@ def download_eta_inv_json(docname):
 
 @frappe.whitelist()
 def get_eta_pdf(docname):
+    check_invoice_permission(docname)
     try:
         sinv_doc_company = frappe.get_value("Sales Invoice", docname, "company")
         if not sinv_doc_company:
@@ -44,7 +46,7 @@ def get_eta_pdf(docname):
 
 @frappe.whitelist()
 def fetch_eta_status(docname):
-    
+    check_invoice_permission(docname)
     company = frappe.get_value("Sales Invoice", docname, "company")
     connector = get_company_eta_connector(company)
     return update_eta_docstatus(connector, docname)
@@ -119,6 +121,7 @@ def autosubmit_eta_live_submission(docname, connector):
 
 @frappe.whitelist()
 def submit_eta_invoice(docname, submission_reason=None):
+    check_invoice_permission(docname, "write")
     try:
        
         submitted_by = frappe.session.user
@@ -134,6 +137,7 @@ def submit_eta_invoice(docname, submission_reason=None):
 @frappe.whitelist()
 def check_existing_eta_logs(docname):
     """Check if there are existing ETA logs for this invoice"""
+    check_invoice_permission(docname)
     try:
         existing_logs = frappe.get_all(
             "ETA Log Documents",
@@ -155,6 +159,7 @@ def check_existing_eta_logs(docname):
 
 @frappe.whitelist()
 def cancel_eta_invoice(docname, reason):
+    check_invoice_permission(docname, "write")
     try:
         doc = frappe.get_doc("Sales Invoice", docname)
         connector = get_company_eta_connector(doc.company)

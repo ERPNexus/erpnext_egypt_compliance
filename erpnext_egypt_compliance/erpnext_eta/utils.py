@@ -49,6 +49,17 @@ def eta_round(_value: float, decimal: int = 5) -> float:
 	return round(_value, precision)
 
 
+INVOICE_DOCTYPES = ("Sales Invoice", "POS Invoice")
+
+
+def check_invoice_permission(docname, ptype="read", doctype="Sales Invoice"):
+	"""Every whitelisted ETA action runs for one invoice the user may read (or write): checked first,
+	before any write, commit or call to ETA. The scheduler's paths call the builders directly."""
+	if doctype not in INVOICE_DOCTYPES:
+		raise frappe.PermissionError(frappe._("Not an invoice: {0}").format(doctype))
+	frappe.has_permission(doctype, ptype, docname, throw=True)
+
+
 # --- eta_helper.py ---
 def get_company_eta_connector(company, throw_if_no_connector=True):
 	connector = frappe.get_all(
