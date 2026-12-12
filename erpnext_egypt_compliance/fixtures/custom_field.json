@@ -2660,7 +2660,7 @@
   "name": "Sales Invoice-eta_status",
   "no_copy": 1,
   "non_negative": 0,
-  "options": "\nSubmitted\nValid\nInvalid\nRejected\nCancelled",
+  "options": "\nSubmitted\nValid\nInvalid\nRejected\nCancelled\nHeld\nPending",
   "permlevel": 0,
   "placeholder": null,
   "precision": "",

@@ -104,7 +104,8 @@ def test_return_receipt_is_not_built_or_sent(monkeypatch):
     _no_send(monkeypatch)
     monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: 1)
     ereceipt_schema.submit_ereceipt("POS-1", "Profile", "POS Invoice")
-    assert len(msgs) == 1 and logs == []
+    # owner decision #11: tracked as pending (POS Invoice has no eta_status field: nothing written)
+    assert msgs == [] and logs == []
 
 
 def test_return_receipt_skipped_in_before_submit_validation(monkeypatch):
@@ -112,10 +113,9 @@ def test_return_receipt_skipped_in_before_submit_validation(monkeypatch):
 
     msgs, logs = _record(monkeypatch)
     _no_send(monkeypatch)
-    pre_validation._validate_ereceipt_before_submit(
-        frappe._dict(name="POS-1", doctype="POS Invoice", is_return=1)
-    )
-    assert len(msgs) == 1 and logs == []
+    doc = frappe._dict(name="POS-1", doctype="POS Invoice", is_return=1)
+    pre_validation._validate_ereceipt_before_submit(doc)
+    assert doc.eta_status == "Pending" and msgs == [] and logs == []
 
 
 def test_normal_receipt_is_still_built_and_sent(monkeypatch):
@@ -182,13 +182,17 @@ def test_a_paid_row_is_untouched_by_the_free_row_path(monkeypatch):
     assert (m["unit_price"], m["net_sale"], m["total_sale"]) == (100, 950, 1000)
 
 
-def test_a_free_row_with_no_price_anywhere_is_not_guessed(monkeypatch):
-    """No list price on the row and none resolvable: declare 0 rather than invent a value."""
+def test_a_free_row_with_no_price_anywhere_is_held_like_the_e_invoice(monkeypatch):
+    """Owner decision #10 (review E-02): no list price anywhere -> MissingListPrice, the same
+    outcome as the e-invoice path, never a silent 0."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
     row = _row(is_free_item=1, net_rate=0, net_amount=0, discount_amount=0, base_price_list_rate=0)
     _setup(monkeypatch, [row])
     monkeypatch.setattr(ereceipt_schema, "item_list_rate", lambda *a, **k: 0.0)
-    m = ereceipt_schema._get_item_metrics(row)
-    assert m["unit_price"] == 0
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    with pytest.raises(MissingListPrice):
+        ereceipt_schema._get_item_metrics(row)
 
 
 # --- eta_invoice_line hook on the receipt (van) path -------------------------------------------

@@ -5,6 +5,7 @@ import frappe
 import json
 from datetime import datetime
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    NOT_TO_SEND,
     check_invoice_permission,
     get_company_eta_connector,
 )
@@ -27,6 +28,7 @@ def get_invoice_names_to_sign(company):
             ["company", "=", company],
             ["posting_date", ">=", connector.signature_start_date],
             ["eta_signature", "=", ""],
+            ["eta_status", "not in", NOT_TO_SEND],  # held (no list price) or a pending return
         ],
         order_by="posting_date",
     )

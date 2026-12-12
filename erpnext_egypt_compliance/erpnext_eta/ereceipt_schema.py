@@ -12,10 +12,12 @@ from pydantic import BaseModel, Field, conint, validator
 
 from frappe.utils import flt
 
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, free_row_list_price, item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    PENDING,
     check_invoice_permission,
     eta_datetime_issued_format,
+    hold,
     get_company_eta_connector,
 )
 from frappe import _
@@ -401,6 +403,8 @@ def build_erceipt_json(docname: str, doctype: str):
 @frappe.whitelist()
 def download_ereceipt_json(docname, doctype):
     check_invoice_permission(docname, "read", doctype)
+    if frappe.db.get_value(doctype, docname, "is_return"):
+        frappe.throw(_("Return receipts are not sent to ETA yet"), title=_("Download e-Receipt Failed"))
     try:
         file_content = build_erceipt_json(docname, doctype)
         ereceipt_as_json = file_content.model_dump_json(exclude_none=True)
@@ -418,17 +422,14 @@ def download_eta_ereceipt_json(docname, file_content):
     frappe.local.response.type = "download"
 
 
-def notify_return_not_sent() -> None:
-    """Return receipts (type r + reference to the original receipt UUID) are not built yet."""
-    frappe.msgprint(_("Return receipts are not sent to ETA yet"), alert=True, indicator="orange")
-
-
 @frappe.whitelist()
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
     check_invoice_permission(docname, "write", doctype)
     if frappe.db.get_value(doctype, docname, "is_return"):
-        notify_return_not_sent()
+        # owner decision #11: tracked as pending until return receipts (type r) exist
+        if doctype == "Sales Invoice":  # the only one with an eta_status field
+            hold(frappe._dict(doctype=doctype, name=docname), PENDING, write=True)
         return
     try:
         ereceipt = build_erceipt_json(docname, doctype)
@@ -605,18 +606,14 @@ def _free_row_list_rate(_item: dict) -> float:
     from the row declared unitPrice 0 -- goods given away worth nothing to the tax authority.
     A row that still carries a list price keeps it; otherwise it comes from Item Price, which is
     in the price list currency (plc_conversion_rate turns it into EGP, as on the e-invoice).
-    With no price anywhere we declare 0 rather than invent a value."""
+    With no price anywhere it raises MissingListPrice, as the e-invoice does: the document is
+    held until the price is fixed (owner decision #10), never declared at 0."""
     if not _item.get("is_free_item"):
         return 0.0
     egp = flt(_item.get("base_price_list_rate"))
     if egp:
         return egp
-    price = item_list_rate(
-        _item,
-        POS_INVOICE_RAW_DATA.get("selling_price_list"),
-        customer=POS_INVOICE_RAW_DATA.get("customer"),
-        on_date=POS_INVOICE_RAW_DATA.get("posting_date"),
-    )
+    price = free_row_list_price(POS_INVOICE_RAW_DATA, _item, item_list_rate)
     return flt(price) * (flt(POS_INVOICE_RAW_DATA.get("plc_conversion_rate")) or 1)
 
 

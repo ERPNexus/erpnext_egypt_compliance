@@ -15,7 +15,7 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 )
 from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import ItemWiseTaxDetails
 from erpnext_egypt_compliance.erpnext_eta.legacy_einvoice import _abs_values
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, free_row_list_price, item_list_rate
 INVOICE_RAW_DATA = {}
 COMPANY_DATA = {}
 # Whether item-level discounts are shown on the ETA tax invoice for the current
@@ -627,27 +627,15 @@ def _free_row_list_rates(_item_data: Dict):
     resets its price_list_rate to 0, so the price comes from Item Price. Item Price is in the
     PRICE LIST currency; ERPNext's own relation turns it into company currency (EGP) with
     plc_conversion_rate, and into the invoice currency with conversion_rate. A free row that
-    already carries a list price keeps it. A free row with no price anywhere is refused: it
-    would give away goods worth 0 to the tax authority."""
+    already carries a list price keeps it. A free row with no price anywhere raises
+    MissingListPrice: the submit hook holds the ETA document (never 0 to the tax authority)."""
     if not _item_data.get("is_free_item"):
         return None
     egp = _item_data.get("base_price_list_rate") or 0.0
     if egp:
         sold = _item_data.get("price_list_rate") or egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
         return egp, sold
-    price_list = INVOICE_RAW_DATA.get("selling_price_list")
-    price = item_list_rate(
-        _item_data,
-        price_list,
-        customer=INVOICE_RAW_DATA.get("customer"),
-        on_date=INVOICE_RAW_DATA.get("posting_date"),
-    )
-    if not price:
-        frappe.throw(
-            _("No list price for item {0} in price list {1}").format(
-                _item_data.get("item_code"), price_list
-            )
-        )
+    price = free_row_list_price(INVOICE_RAW_DATA, _item_data, item_list_rate)
     egp = price * (INVOICE_RAW_DATA.get("plc_conversion_rate") or 1)
     return egp, egp / (INVOICE_RAW_DATA.get("conversion_rate") or 1)
 

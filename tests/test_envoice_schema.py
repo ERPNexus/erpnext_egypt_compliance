@@ -355,15 +355,16 @@ def test_free_row_gets_list_price_when_show_discount_off(monkeypatch):
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
     monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
     monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
-    assert _get_item_unit_value(_FREE_ROW) == Value(currencySold="EGP", amountEGP=100.0)
-    assert _get_sales_and_net_totals(_FREE_ROW) == (100.0, 0.0)
+    row = dict(_FREE_ROW)
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=100.0)
+    assert _get_sales_and_net_totals(row) == (100.0, 0.0)
 
     monkeypatch.setattr(frappe, "get_doc", lambda *a, **k: frappe._dict(as_dict=lambda: {}))
     monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
     monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
     monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
     monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])  # no installed app's line hook
-    data = einvoice_schema._get_item_data(_FREE_ROW)
+    data = einvoice_schema._get_item_data(row)
     assert data["sales_total"] == 100.0
     assert data["net_total"] == 0.0
     assert data["discount"] == [Discount(rate=100, amount=100)]
@@ -380,13 +381,46 @@ def test_free_row_foreign_currency_uses_conversion_rate(monkeypatch):
     assert _get_sales_and_net_totals(row) == (180.0, 0.0)
 
 
-def test_free_row_without_any_price_is_refused(monkeypatch):
+def test_free_row_without_any_price_is_held(monkeypatch):
+    """Owner decision #10: MissingListPrice (the submit hook holds the ETA document on it)."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
     monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 0.0)
-    with pytest.raises(frappe.ValidationError, match="X"):
-        _get_sales_and_net_totals(_FREE_ROW)
-    with pytest.raises(frappe.ValidationError, match="PL"):
-        _get_item_unit_value(_FREE_ROW)
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    with pytest.raises(MissingListPrice, match="X"):
+        _get_sales_and_net_totals(dict(_FREE_ROW))
+    with pytest.raises(MissingListPrice, match="X"):
+        _get_item_unit_value(dict(_FREE_ROW))
+
+
+def test_a_stamped_free_row_price_wins_over_live_item_price(monkeypatch):
+    """Review E-06: an app's eta_free_row_list_price hook (MODAR's price stamped at submit) is read,
+    never the live Item Price, so a price edited after signing cannot change the signed document.
+    E-09: resolved once per row."""
+    inv = {"currency": "EGP", "selling_price_list": "PL", "plc_conversion_rate": 1.0}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 1 / 0)
+    calls = []
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: ["stamp"] if name == "eta_free_row_list_price" else [])
+    monkeypatch.setattr(frappe, "get_attr", lambda path: lambda invoice, item: calls.append(1) or 80.0)
+    row = dict(_FREE_ROW)
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=80.0)
+    assert _get_sales_and_net_totals(row) == (80.0, 0.0)
+    assert calls == [1]
+
+
+def test_item_price_is_read_once_per_free_row(monkeypatch):
+    """Review E-09: the unit value and the totals share one lookup."""
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    calls = []
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: calls.append(1) or 100.0)
+    row = dict(_FREE_ROW)
+    _get_item_unit_value(row)
+    _get_sales_and_net_totals(row)
+    assert calls == [1]
 
 
 def test_priced_free_row_and_paid_rows_are_unchanged(monkeypatch):
