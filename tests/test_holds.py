@@ -93,3 +93,65 @@ def test_held_and_pending_documents_are_never_signed(invoice, status, listed):
     )
     filters = [["name", "=", invoice], ["eta_status", "not in", NOT_TO_SEND]]
     assert bool(frappe.get_all("Sales Invoice", filters=filters)) is listed
+
+
+# --- final review M2: a van e-receipt (POS Invoice) is held, recorded and alerted once -----------
+
+
+def _pos_status_field():
+    """POS Invoice-eta_status as this app's fixture makes it (a migrate syncs it); additive DDL."""
+    if frappe.db.has_column("POS Invoice", "eta_status"):
+        return
+    import json, os
+
+    path = os.path.join(os.path.dirname(ereceipt_schema.__file__), "..", "fixtures", "custom_field.json")
+    field = [f for f in json.load(open(path)) if f["name"] == "POS Invoice-eta_status"][0]
+    frappe.get_doc({k: v for k, v in field.items() if k not in ("modified",)}).insert(ignore_permissions=True)
+
+
+@pytest.fixture
+def pos_invoice():
+    _pos_status_field()
+    name = frappe.get_all("POS Invoice", {"docstatus": 1, "is_return": 0}, pluck="name", limit=1)
+    if not name:
+        pytest.skip("no POS Invoice on this site")
+    frappe.db.set_value("POS Invoice", name[0], "eta_status", "", update_modified=False)
+    return name[0]
+
+
+def _priceless(monkeypatch):
+    def missing(*a, **k):
+        raise MissingListPrice("X", "PL")
+
+    monkeypatch.setattr(ereceipt_schema, "build_erceipt_json", missing)
+    monkeypatch.setattr(ereceipt_schema, "check_invoice_permission", lambda *a, **k: None)
+    alerts, shown = [], []
+    real_hooks = frappe.get_hooks
+    monkeypatch.setattr(
+        frappe, "get_hooks", lambda name, *a, **k: ["held"] if name == "eta_document_held" else real_hooks(name, *a, **k)
+    )
+    real_attr = frappe.get_attr
+    monkeypatch.setattr(
+        frappe, "get_attr", lambda path: (lambda doc, error: alerts.append(doc.name)) if path == "held" else real_attr(path)
+    )
+    monkeypatch.setattr(frappe, "msgprint", lambda *a, **k: shown.append(a))
+    return alerts, shown
+
+
+def test_a_held_van_receipt_is_recorded_and_alerted_once(pos_invoice, monkeypatch):
+    alerts, shown = _priceless(monkeypatch)
+    for _ in range(3):  # three clicks on "Submit e-Receipt", or three bulk runs
+        ereceipt_schema.submit_ereceipt(pos_invoice, "any", "POS Invoice")
+    assert frappe.db.get_value("POS Invoice", pos_invoice, "eta_status") == "Held"
+    assert alerts == [pos_invoice]  # the bell once, when it first became held
+    assert len(shown) == 3  # the clicker is told every time that it is held
+
+
+def test_a_bulk_run_skips_held_van_receipts(pos_invoice, monkeypatch):
+    from erpnext_egypt_compliance.erpnext_eta import eta_patches
+
+    frappe.db.set_value("POS Invoice", pos_invoice, "eta_status", "Held", update_modified=False)
+    sent = []
+    monkeypatch.setattr(eta_patches, "submit_ereceipt", lambda name, *a: sent.append(name))
+    eta_patches.submit_bulk_ereceipts("POS Invoice", {"name": pos_invoice})
+    assert sent == []

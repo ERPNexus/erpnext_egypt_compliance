@@ -1,9 +1,13 @@
 
 import frappe
 from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import submit_ereceipt
+from erpnext_egypt_compliance.erpnext_eta.utils import NOT_TO_SEND
 
 def submit_bulk_ereceipts(doctype: str, filters: dict):
 	args = frappe._dict(filters)
+	if frappe.db.has_column(doctype, "eta_status"):
+		# held (a gift with no price) or pending (a return): never sent, so never retried here
+		args.setdefault("eta_status", ["not in", NOT_TO_SEND])
 	douments = frappe.db.get_all(
 		doctype,
 		filters=args,
