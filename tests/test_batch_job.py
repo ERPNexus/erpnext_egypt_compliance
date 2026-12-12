@@ -54,3 +54,44 @@ def test_outer_loop_logs_without_attribute_error(monkeypatch):
     main.autosubmit_eta_batch_process()
     assert len(calls) == 1
     assert calls[0][1]["title"] == "Auto Submission Error"
+
+
+# --- review E2: a held invoice released on a later day is still batched, inside ETA's window ----
+
+
+def _batch(monkeypatch, connector, docs, ages):
+    seen, built = {}, []
+    monkeypatch.setattr(main, "get_company_eta_connector", lambda company, throw_if_no_connector=True: connector)
+
+    def fake_get_all(doctype, **kw):
+        seen.update(kw)
+        return docs
+
+    monkeypatch.setattr(frappe, "get_all", fake_get_all)
+    monkeypatch.setattr(main, "get_eta_inv_datetime_diff", lambda name: ages[name])
+    monkeypatch.setattr(main, "get_invoice_asjson", lambda name, as_dict=False: built.append(name) or {"n": name})
+    monkeypatch.setattr(main, "submit_einvoice_background_logger", lambda *a, **k: None)
+    main.get_batch_invoices("Co A")
+    return seen, built
+
+
+def test_the_batch_takes_released_invoices_still_inside_the_window(monkeypatch):
+    from frappe.utils import add_days, nowdate
+
+    connector = frappe._dict(submission_mode="Auto", eta_batch_size=5, delay_in_hours=0)
+    seen, built = _batch(monkeypatch, connector, ["OLD", "IN", "NEW"], {"OLD": 24 * 8, "IN": 24 * 3, "NEW": 1})
+    assert ["posting_date", ">=", add_days(nowdate(), -main.ETA_ISSUANCE_DAYS)] in seen["filters"]
+    assert not any(f[0] == "posting_date" and f[1] == "=" for f in seen["filters"])
+    assert seen["order_by"] == "posting_date asc, posting_time asc"  # the oldest first, before it expires
+    assert built == ["IN", "NEW"]
+
+
+def test_the_connectors_grace_period_sets_the_window(monkeypatch):
+    from frappe.utils import add_days, nowdate
+
+    connector = frappe._dict(
+        submission_mode="Auto", eta_batch_size=5, delay_in_hours=0, einvoice_submission_grace_period=48
+    )
+    seen, built = _batch(monkeypatch, connector, ["A", "B"], {"A": 50, "B": 47})
+    assert ["posting_date", ">=", add_days(nowdate(), -2)] in seen["filters"]
+    assert built == ["B"]
