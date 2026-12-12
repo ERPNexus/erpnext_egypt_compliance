@@ -518,8 +518,8 @@ def test_any_eta_sub_type_of_the_tax_tables_is_accepted(monkeypatch):
 
 
 def test_a_priceless_gift_on_submit_ereceipt_holds_and_alerts(monkeypatch):
-    """Owner decision #10 on the receipt path: not an Error Log only. Sales Invoice: Held + alert;
-    POS Invoice (no eta_status field): the alert alone."""
+    """Owner decision #10 on the receipt path: not an Error Log only. Held + alert on both doctypes
+    (POS Invoice has eta_status from this app's fixture, final review M2)."""
     from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
 
     def missing(*a, **k):
@@ -528,11 +528,13 @@ def test_a_priceless_gift_on_submit_ereceipt_holds_and_alerts(monkeypatch):
     written, told = [], []
     monkeypatch.setattr(ereceipt_schema, "check_invoice_permission", lambda *a, **k: None)
     monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: 0)
+    monkeypatch.setattr(frappe.db, "has_column", lambda *a, **k: True)
+    monkeypatch.setattr(frappe, "msgprint", lambda *a, **k: None)
     monkeypatch.setattr(frappe.db, "set_value", lambda dt, dn, f, v, **k: written.append((dt, f, v)))
     monkeypatch.setattr(ereceipt_schema, "build_erceipt_json", missing)
     monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: ["h"] if name == "eta_document_held" else [])
     monkeypatch.setattr(frappe, "get_attr", lambda p: lambda doc, e: told.append((doc.doctype, e.item_code)))
     ereceipt_schema.submit_ereceipt("SINV-1", "P", "Sales Invoice")
     ereceipt_schema.submit_ereceipt("POS-1", "P", "POS Invoice")
-    assert written == [("Sales Invoice", "eta_status", "Held")]
+    assert written == [("Sales Invoice", "eta_status", "Held"), ("POS Invoice", "eta_status", "Held")]
     assert told == [("Sales Invoice", "X"), ("POS Invoice", "X")]
