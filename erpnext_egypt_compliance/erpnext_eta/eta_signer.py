@@ -5,6 +5,8 @@ import frappe
 import json
 from datetime import datetime
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    NOT_TO_SEND,
+    check_invoice_permission,
     get_company_eta_connector,
 )
 
@@ -14,6 +16,7 @@ import base64
 
 @frappe.whitelist()
 def get_invoice_names_to_sign(company):
+    frappe.has_permission("Company", "read", company, throw=True)
     connector = get_company_eta_connector(company)
     docstatus = ["1"]
     if connector.get("all_docstatus"):
@@ -25,6 +28,7 @@ def get_invoice_names_to_sign(company):
             ["company", "=", company],
             ["posting_date", ">=", connector.signature_start_date],
             ["eta_signature", "=", ""],
+            ["eta_status", "not in", NOT_TO_SEND],  # held (no list price) or a pending return
         ],
         order_by="posting_date",
     )
@@ -33,6 +37,7 @@ def get_invoice_names_to_sign(company):
 
 @frappe.whitelist()
 def get_eta_invoice_for_signer(docname):
+    check_invoice_permission(docname, "write")
     try:
         frappe.set_value("Sales Invoice", docname, "eta_signature_date", datetime.today())
         frappe.set_value("Sales Invoice", docname, "eta_signature_time", datetime.now())
@@ -53,6 +58,7 @@ def get_eta_invoice_for_signer(docname):
 
 @frappe.whitelist()
 def set_invoice_signature(docname, signature, doctype="Sales Invoice"):
+    check_invoice_permission(docname, "write", doctype)
     is_valid_base64(signature)
     frappe.set_value(doctype, docname, "eta_signature", signature)
     

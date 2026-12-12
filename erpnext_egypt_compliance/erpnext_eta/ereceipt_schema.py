@@ -1,6 +1,8 @@
 import collections
+import functools
 import hashlib
 import json
+import os
 from datetime import datetime
 from typing import Dict, List, Optional
 from uuid import uuid4
@@ -12,9 +14,19 @@ from pydantic import BaseModel, Field, conint, validator
 
 from frappe.utils import flt
 
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import (
+    MissingListPrice,
+    apply_line_hooks,
+    free_row_list_price,
+    item_list_rate,
+)
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    HELD,
+    PENDING,
+    cash_discount,
+    check_invoice_permission,
     eta_datetime_issued_format,
+    hold,
     get_company_eta_connector,
 )
 from frappe import _
@@ -83,6 +95,14 @@ class SingleExtraReceiptDiscountData(BaseModel):
     description: str
 
 
+@functools.cache
+def _eta_sub_types() -> list:
+    """The ETA sub type codes (non-group rows of fixtures/eta_tax_type.json)."""
+    path = os.path.join(os.path.dirname(__file__), "..", "fixtures", "eta_tax_type.json")
+    with open(path) as f:
+        return [row["name"] for row in json.load(f) if not row.get("is_group")]
+
+
 class SingleTaxableItems(BaseModel):
     taxType: str = Field(..., description="Tax type.")
     amount: float = Field(default=0.0)
@@ -123,6 +143,8 @@ class SingleTaxableItems(BaseModel):
             "V009",
             "V010",
         ]
+        # review E-05: a row's own ETA type is sent, so every sub type of ETA's tables is allowed
+        allowed_sub_types += _eta_sub_types()
         if value not in allowed_sub_types:
             raise ValueError(f"Invalid sub type. Allowed types are {allowed_sub_types}")
         return value
@@ -318,7 +340,7 @@ class Receipt(BaseModel):
     totalSales: float
     totalCommercialDiscount: Optional[float] = None
     totalItemsDiscount: Optional[float] = None
-    # extraReceiptDiscountData: List[SingleExtraReceiptDiscountData]
+    extraReceiptDiscountData: Optional[List[SingleExtraReceiptDiscountData]] = None
     netAmount: float
     # feesAmount: float
     totalAmount: float
@@ -347,9 +369,9 @@ class ItemWiseTaxDetails(BaseModel):
     data : Dict[str, List[float]]
 
 
-@frappe.whitelist()
 def build_erceipt_json(docname: str, doctype: str):
-    """Entry point for creating the POS E-Receipt json."""
+    """Entry point for creating the POS E-Receipt json. Not an RPC: the download and submit RPCs
+    check the user's permission on the invoice, then build it."""
 
     # Set the global raw data: POS_INVOICE_RAW_DATA, COMPANY_DATA
     set_global_raw_data(docname, doctype)
@@ -399,6 +421,9 @@ def build_erceipt_json(docname: str, doctype: str):
 
 @frappe.whitelist()
 def download_ereceipt_json(docname, doctype):
+    check_invoice_permission(docname, "read", doctype)
+    if frappe.db.get_value(doctype, docname, "is_return"):
+        frappe.throw(_("Return receipts are not sent to ETA yet"), title=_("Download e-Receipt Failed"))
     try:
         file_content = build_erceipt_json(docname, doctype)
         ereceipt_as_json = file_content.model_dump_json(exclude_none=True)
@@ -416,16 +441,14 @@ def download_eta_ereceipt_json(docname, file_content):
     frappe.local.response.type = "download"
 
 
-def notify_return_not_sent() -> None:
-    """Return receipts (type r + reference to the original receipt UUID) are not built yet."""
-    frappe.msgprint(_("Return receipts are not sent to ETA yet"), alert=True, indicator="orange")
-
-
 @frappe.whitelist()
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
+    check_invoice_permission(docname, "write", doctype)
     if frappe.db.get_value(doctype, docname, "is_return"):
-        notify_return_not_sent()
+        # owner decision #11: tracked as pending until return receipts (type r) exist
+        if doctype == "Sales Invoice":  # the only one with an eta_status field
+            hold(frappe._dict(doctype=doctype, name=docname), PENDING, write=True)
         return
     try:
         ereceipt = build_erceipt_json(docname, doctype)
@@ -433,6 +456,10 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
         if connector:
             eta_submitter = EReceiptSubmitter(connector)
             processed_docs = eta_submitter.submit_ereceipt(ereceipt.model_dump(exclude_none=True), doctype)
+    except MissingListPrice as e:
+        # owner decision #10: held, and the apps are told (only Sales Invoice has eta_status)
+        fields = frappe.db.get_value(doctype, docname, ["company", "customer", "customer_name"], as_dict=True)
+        hold(frappe._dict(fields or {}, doctype=doctype, name=docname), HELD, e, write=doctype == "Sales Invoice")
     except Exception as e:
         frappe.log_error(title="Submit E-Receipt", message=e, reference_doctype="POS Invoice", reference_name=docname)
         if raise_throw:
@@ -441,9 +468,10 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
                     title=_("Submitting e-Receipt Failed"),)
         
 @frappe.whitelist()      
-def fetch_ereceipt_status(docname, raise_throw=True):
+def fetch_ereceipt_status(docname, raise_throw=True, doctype="POS Invoice"):
+    check_invoice_permission(docname, "read", doctype)
     try:
-        pos_profile = frappe.db.get_value("POS Invoice", docname, "pos_profile")
+        pos_profile = frappe.db.get_value(doctype, docname, "pos_profile")
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
         if connector:
             result = connector.get_receipt_submission(docname)
@@ -550,7 +578,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
     taxable_items = []
     if POS_INVOICE_RAW_DATA.get("taxes"):
         for tax in POS_INVOICE_RAW_DATA.get("taxes"):
-            # TODO: Hardcoded, Type: T1, SubType: V009, amount=_get_tax_amount()
+            if tax.get("disable_eta"):
+                continue
             item_wise_tax_detail_asjson = json.loads(tax.item_wise_tax_detail)
             items_tax_detail_list = ItemWiseTaxDetails(data=item_wise_tax_detail_asjson)
 
@@ -565,8 +594,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
             )
             taxable_items.append(
                 SingleTaxableItems(
-                    taxType="T1",
-                    subType="V001",
+                    taxType=tax.get("eta_tax_type") or "T1",
+                    subType=tax.get("eta_tax_sub_type") or "V001",
                     amount=amount,
                     rate=item_tax_detail[0],
                 )
@@ -601,18 +630,14 @@ def _free_row_list_rate(_item: dict) -> float:
     from the row declared unitPrice 0 -- goods given away worth nothing to the tax authority.
     A row that still carries a list price keeps it; otherwise it comes from Item Price, which is
     in the price list currency (plc_conversion_rate turns it into EGP, as on the e-invoice).
-    With no price anywhere we declare 0 rather than invent a value."""
+    With no price anywhere it raises MissingListPrice, as the e-invoice does: the document is
+    held until the price is fixed (owner decision #10), never declared at 0."""
     if not _item.get("is_free_item"):
         return 0.0
     egp = flt(_item.get("base_price_list_rate"))
     if egp:
         return egp
-    price = item_list_rate(
-        _item,
-        POS_INVOICE_RAW_DATA.get("selling_price_list"),
-        customer=POS_INVOICE_RAW_DATA.get("customer"),
-        on_date=POS_INVOICE_RAW_DATA.get("posting_date"),
-    )
+    price = free_row_list_price(POS_INVOICE_RAW_DATA, _item, item_list_rate)
     return flt(price) * (flt(POS_INVOICE_RAW_DATA.get("plc_conversion_rate")) or 1)
 
 
@@ -633,7 +658,8 @@ def _line_amounts(_item: dict, unit_price: float, net_sale: float, items_discoun
     net_sale = flt(net_sale, 5)
     commercial = flt(total_sale - net_sale, 5)
     if taxable_items:
-        item_total = net_sale + sum(tax.amount for tax in taxable_items)
+        # withholding (T4) is taken off the line total, every other tax is added
+        item_total = net_sale + sum(-t.amount if t.taxType == "T4" else t.amount for t in taxable_items)
     else:
         # No tax rows: the row's own rate if it has one, otherwise no tax.
         item_total = net_sale * (1 + (_item.get("tax_rate") or 0) / 100)
@@ -753,6 +779,13 @@ def _receipt_totals(item_data: List[SingleItemData]) -> Dict:
     items = s(d.amount for i in item_data for d in i.itemDiscountData or [])
     if commercial:
         totals["totalCommercialDiscount"] = commercial
+    if cash_discount(POS_INVOICE_RAW_DATA):
+        # review E-04: ERPNext kept rows and VAT whole; the discount comes off the total once
+        extra = abs(flt(POS_INVOICE_RAW_DATA.get("base_discount_amount")
+                        or flt(POS_INVOICE_RAW_DATA.get("discount_amount")) * _conversion_rate()))
+        if extra:
+            totals["extraReceiptDiscountData"] = [SingleExtraReceiptDiscountData(amount=extra, description="Discount")]
+            totals["totalAmount"] = flt(totals["totalAmount"] - extra, 5)
     if items:
         totals["totalItemsDiscount"] = items
     return totals

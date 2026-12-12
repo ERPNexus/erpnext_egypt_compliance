@@ -104,7 +104,8 @@ def test_return_receipt_is_not_built_or_sent(monkeypatch):
     _no_send(monkeypatch)
     monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: 1)
     ereceipt_schema.submit_ereceipt("POS-1", "Profile", "POS Invoice")
-    assert len(msgs) == 1 and logs == []
+    # owner decision #11: tracked as pending (POS Invoice has no eta_status field: nothing written)
+    assert msgs == [] and logs == []
 
 
 def test_return_receipt_skipped_in_before_submit_validation(monkeypatch):
@@ -112,10 +113,9 @@ def test_return_receipt_skipped_in_before_submit_validation(monkeypatch):
 
     msgs, logs = _record(monkeypatch)
     _no_send(monkeypatch)
-    pre_validation._validate_ereceipt_before_submit(
-        frappe._dict(name="POS-1", doctype="POS Invoice", is_return=1)
-    )
-    assert len(msgs) == 1 and logs == []
+    doc = frappe._dict(name="POS-1", doctype="POS Invoice", is_return=1)
+    pre_validation._validate_ereceipt_before_submit(doc)
+    assert doc.eta_status == "Pending" and msgs == [] and logs == []
 
 
 def test_normal_receipt_is_still_built_and_sent(monkeypatch):
@@ -182,13 +182,17 @@ def test_a_paid_row_is_untouched_by_the_free_row_path(monkeypatch):
     assert (m["unit_price"], m["net_sale"], m["total_sale"]) == (100, 950, 1000)
 
 
-def test_a_free_row_with_no_price_anywhere_is_not_guessed(monkeypatch):
-    """No list price on the row and none resolvable: declare 0 rather than invent a value."""
+def test_a_free_row_with_no_price_anywhere_is_held_like_the_e_invoice(monkeypatch):
+    """Owner decision #10 (review E-02): no list price anywhere -> MissingListPrice, the same
+    outcome as the e-invoice path, never a silent 0."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
     row = _row(is_free_item=1, net_rate=0, net_amount=0, discount_amount=0, base_price_list_rate=0)
     _setup(monkeypatch, [row])
     monkeypatch.setattr(ereceipt_schema, "item_list_rate", lambda *a, **k: 0.0)
-    m = ereceipt_schema._get_item_metrics(row)
-    assert m["unit_price"] == 0
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    with pytest.raises(MissingListPrice):
+        ereceipt_schema._get_item_metrics(row)
 
 
 # --- eta_invoice_line hook on the receipt (van) path -------------------------------------------
@@ -456,3 +460,79 @@ def test_built_receipt_sends_the_discount_totals_and_hashes_what_it_sends(monkey
     assert receipt["header"]["currency"] == "EGP"
     unhashed = {**receipt, "header": {**receipt["header"], "uuid": ""}}  # hashed with an empty uuid
     assert receipt["header"]["uuid"] == ereceipt_schema.validate_and_generate_uuid(unhashed)
+
+
+# --- review E-04: a cash/non-trade Grand Total discount on a receipt ---------------------------
+
+
+def test_a_cash_grand_total_discount_is_the_extra_receipt_discount(monkeypatch):
+    """ERPNext leaves rows and VAT whole for a cash discount: 100 + 14 - 10 = 104."""
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row], 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(
+        apply_discount_on="Grand Total", is_cash_or_non_trade_discount=1, discount_amount=10, base_discount_amount=10
+    )
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    lines = ereceipt_schema.get_pos_receipt_item_data()
+    totals = ereceipt_schema._receipt_totals(lines)
+    assert totals["totalAmount"] == 104
+    assert [d.amount for d in totals["extraReceiptDiscountData"]] == [10]
+
+
+def test_a_spread_discount_is_never_an_extra_receipt_discount(monkeypatch):
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row], 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(apply_discount_on="Grand Total", discount_amount=10)
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    totals = ereceipt_schema._receipt_totals(ereceipt_schema.get_pos_receipt_item_data())
+    assert "extraReceiptDiscountData" not in totals and totals["totalAmount"] == 114
+
+
+# --- review E-05: each tax row keeps its ETA type; withholding (T4) is subtracted --------------
+
+
+def test_withholding_is_subtracted_and_keeps_its_type(monkeypatch):
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row])
+    ereceipt_schema.POS_INVOICE_RAW_DATA["taxes"] = [
+        frappe._dict(eta_tax_type="T1", eta_tax_sub_type="V009", item_wise_tax_detail=json.dumps({"X": [14, 0]})),
+        frappe._dict(eta_tax_type="T4", eta_tax_sub_type="W010", item_wise_tax_detail=json.dumps({"X": [1, 0]})),
+        frappe._dict(disable_eta=1, eta_tax_type="T1", item_wise_tax_detail=json.dumps({"X": [5, 0]})),
+    ]
+    m = ereceipt_schema._get_item_metrics(row)
+    assert [(t.taxType, t.subType, t.amount) for t in m["taxable_items"]] == [("T1", "V009", 14), ("T4", "W010", 1)]
+    assert m["item_total"] == 113
+
+
+def test_any_eta_sub_type_of_the_tax_tables_is_accepted(monkeypatch):
+    """E-05 must not refuse a receipt whose tax row has another ETA type (T2 table tax, Tbl01)."""
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row])
+    ereceipt_schema.POS_INVOICE_RAW_DATA["taxes"] = [
+        frappe._dict(eta_tax_type="T2", eta_tax_sub_type="Tbl01", item_wise_tax_detail=json.dumps({"X": [5, 0]})),
+    ]
+    m = ereceipt_schema._get_item_metrics(row)
+    assert [(t.taxType, t.subType, t.amount) for t in m["taxable_items"]] == [("T2", "Tbl01", 5)]
+    with pytest.raises(Exception):
+        ereceipt_schema.SingleTaxableItems(taxType="T1", subType="NOPE", amount=1, rate=1)
+
+
+def test_a_priceless_gift_on_submit_ereceipt_holds_and_alerts(monkeypatch):
+    """Owner decision #10 on the receipt path: not an Error Log only. Sales Invoice: Held + alert;
+    POS Invoice (no eta_status field): the alert alone."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
+    def missing(*a, **k):
+        raise MissingListPrice("X", "PL")
+
+    written, told = [], []
+    monkeypatch.setattr(ereceipt_schema, "check_invoice_permission", lambda *a, **k: None)
+    monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: 0)
+    monkeypatch.setattr(frappe.db, "set_value", lambda dt, dn, f, v, **k: written.append((dt, f, v)))
+    monkeypatch.setattr(ereceipt_schema, "build_erceipt_json", missing)
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: ["h"] if name == "eta_document_held" else [])
+    monkeypatch.setattr(frappe, "get_attr", lambda p: lambda doc, e: told.append((doc.doctype, e.item_code)))
+    ereceipt_schema.submit_ereceipt("SINV-1", "P", "Sales Invoice")
+    ereceipt_schema.submit_ereceipt("POS-1", "P", "POS Invoice")
+    assert written == [("Sales Invoice", "eta_status", "Held")]
+    assert told == [("Sales Invoice", "X"), ("POS Invoice", "X")]

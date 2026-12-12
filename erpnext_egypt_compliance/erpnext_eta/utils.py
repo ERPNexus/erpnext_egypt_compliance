@@ -49,6 +49,40 @@ def eta_round(_value: float, decimal: int = 5) -> float:
 	return round(_value, precision)
 
 
+INVOICE_DOCTYPES = ("Sales Invoice", "POS Invoice")
+
+
+def cash_discount(doc) -> bool:
+	"""ERPNext keeps rows and taxes whole only for a cash/non-trade discount on the Grand Total
+	(taxes_and_totals.apply_discount_amount); every other document discount is spread into the rows."""
+	return doc.get("apply_discount_on") == "Grand Total" and bool(doc.get("is_cash_or_non_trade_discount"))
+
+# eta_status of a document that is not to be signed, sent or nagged about: "Held" (a free row with
+# no list price, owner decision #10) and "Pending" (a return receipt, not sent yet, decision #11)
+HELD, PENDING = "Held", "Pending"
+NOT_TO_SEND = (HELD, PENDING)
+
+
+def hold(doc, status: str, error=None, write: bool = False) -> None:
+	"""Mark the ETA document held or pending (the invoice itself stays submitted). In before_submit
+	the field is saved with the document; `write` stores it on an already submitted one. On a hold,
+	every app's `eta_document_held` hook, fn(doc, error), is told (MODAR alerts the accountant)."""
+	if write:
+		frappe.db.set_value(doc.doctype, doc.name, "eta_status", status, update_modified=False)
+	doc.eta_status = status
+	if error is not None:
+		for path in frappe.get_hooks("eta_document_held") or []:
+			frappe.get_attr(path)(doc, error)
+
+
+def check_invoice_permission(docname, ptype="read", doctype="Sales Invoice"):
+	"""Every whitelisted ETA action runs for one invoice the user may read (or write): checked first,
+	before any write, commit or call to ETA. The scheduler's paths call the builders directly."""
+	if doctype not in INVOICE_DOCTYPES:
+		raise frappe.PermissionError(frappe._("Not an invoice: {0}").format(doctype))
+	frappe.has_permission(doctype, ptype, docname, throw=True)
+
+
 # --- eta_helper.py ---
 def get_company_eta_connector(company, throw_if_no_connector=True):
 	connector = frappe.get_all(
@@ -199,6 +233,7 @@ def check_unsigned_invoices_and_notify():
 					filters=[
 						["docstatus", "=", 1],  # Submitted
 						["eta_signature", "in", ["", None]],  # No signature
+						["eta_status", "not in", NOT_TO_SEND],  # not held or pending
 						["modified", "<=", cutoff_time],  # Older than 2 hours
 						["company", "=", company],  # Filter by company
 					],
@@ -272,6 +307,7 @@ def check_not_submitted_invoices_and_notify():
 						["docstatus", "=", 1],  # Submitted
 						["eta_signature", "not in", ["", None]], # Signed
 						["eta_uuid", "in", ["", None]],  # Not submitted to ETA
+						["eta_status", "not in", NOT_TO_SEND],  # not held or pending
 						["modified", "<=", cutoff_time],  # Older than 2 hours
 						["company", "=", company],  # Filter by company
 					],

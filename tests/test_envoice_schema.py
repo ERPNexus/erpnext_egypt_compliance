@@ -355,15 +355,16 @@ def test_free_row_gets_list_price_when_show_discount_off(monkeypatch):
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
     monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
     monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 100.0)
-    assert _get_item_unit_value(_FREE_ROW) == Value(currencySold="EGP", amountEGP=100.0)
-    assert _get_sales_and_net_totals(_FREE_ROW) == (100.0, 0.0)
+    row = dict(_FREE_ROW)
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=100.0)
+    assert _get_sales_and_net_totals(row) == (100.0, 0.0)
 
     monkeypatch.setattr(frappe, "get_doc", lambda *a, **k: frappe._dict(as_dict=lambda: {}))
     monkeypatch.setattr(einvoice_schema, "_get_item_code_and_type", lambda d: ("EG-1", "EGS"))
     monkeypatch.setattr(frappe, "get_value", lambda *a, **k: "EA")
     monkeypatch.setattr(einvoice_schema, "_get_item_taxable_items", lambda *a: [])
     monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])  # no installed app's line hook
-    data = einvoice_schema._get_item_data(_FREE_ROW)
+    data = einvoice_schema._get_item_data(row)
     assert data["sales_total"] == 100.0
     assert data["net_total"] == 0.0
     assert data["discount"] == [Discount(rate=100, amount=100)]
@@ -380,13 +381,46 @@ def test_free_row_foreign_currency_uses_conversion_rate(monkeypatch):
     assert _get_sales_and_net_totals(row) == (180.0, 0.0)
 
 
-def test_free_row_without_any_price_is_refused(monkeypatch):
+def test_free_row_without_any_price_is_held(monkeypatch):
+    """Owner decision #10: MissingListPrice (the submit hook holds the ETA document on it)."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
     monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
     monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 0.0)
-    with pytest.raises(frappe.ValidationError, match="X"):
-        _get_sales_and_net_totals(_FREE_ROW)
-    with pytest.raises(frappe.ValidationError, match="PL"):
-        _get_item_unit_value(_FREE_ROW)
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    with pytest.raises(MissingListPrice, match="X"):
+        _get_sales_and_net_totals(dict(_FREE_ROW))
+    with pytest.raises(MissingListPrice, match="X"):
+        _get_item_unit_value(dict(_FREE_ROW))
+
+
+def test_a_stamped_free_row_price_wins_over_live_item_price(monkeypatch):
+    """Review E-06: an app's eta_free_row_list_price hook (MODAR's price stamped at submit) is read,
+    never the live Item Price, so a price edited after signing cannot change the signed document.
+    E-09: resolved once per row."""
+    inv = {"currency": "EGP", "selling_price_list": "PL", "plc_conversion_rate": 1.0}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: 1 / 0)
+    calls = []
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: ["stamp"] if name == "eta_free_row_list_price" else [])
+    monkeypatch.setattr(frappe, "get_attr", lambda path: lambda invoice, item: calls.append(1) or 80.0)
+    row = dict(_FREE_ROW)
+    assert _get_item_unit_value(row) == Value(currencySold="EGP", amountEGP=80.0)
+    assert _get_sales_and_net_totals(row) == (80.0, 0.0)
+    assert calls == [1]
+
+
+def test_item_price_is_read_once_per_free_row(monkeypatch):
+    """Review E-09: the unit value and the totals share one lookup."""
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", {"currency": "EGP", "selling_price_list": "PL"})
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    calls = []
+    monkeypatch.setattr(einvoice_schema, "item_list_rate", lambda *a, **k: calls.append(1) or 100.0)
+    row = dict(_FREE_ROW)
+    _get_item_unit_value(row)
+    _get_sales_and_net_totals(row)
+    assert calls == [1]
 
 
 def test_priced_free_row_and_paid_rows_are_unchanged(monkeypatch):
@@ -605,8 +639,8 @@ def _invoice_env(monkeypatch, overrides):
          "base_net_amount": 1000.0, "base_amount": 1000.0, "item_name": code}
         for code in ("X", "Y")
     ]
-    if inv.get("apply_discount_on") == "Net Total" and inv.get("discount_amount"):
-        for row in inv["items"]:  # ERPNext's own distribution of a Net Total discount
+    if inv.get("discount_amount") and not einvoice_schema.cash_discount(inv):
+        for row in inv["items"]:  # ERPNext's own distribution of a Net Total (or non-cash Grand Total) discount
             row["net_amount"] = row["base_net_amount"] = row["net_rate"] = row["rate"] = 900.0
     _line_env(monkeypatch, inv)
     monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", True)
@@ -623,13 +657,23 @@ _TAX_XY = {"eta_tax_type": "T1", "eta_tax_sub_type": "V009",
 
 
 def test_grand_total_discount_is_extra_discount_after_tax(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 228.0,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 228.0,
                                      "base_discount_amount": 228.0})
     assert [l["netTotal"] for l in doc["invoiceLines"]] == [1000.0, 1000.0]
     assert doc["taxTotals"] == [{"taxType": "T1", "amount": 280.0}]
     assert doc["extraDiscountAmount"] == 228.0
     assert doc["totalAmount"] == 2052.0
     assert doc["netAmount"] == 2000.0
+
+
+def test_grand_total_discount_without_the_cash_flag_is_on_the_lines(monkeypatch):
+    """Review E-01: ERPNext spreads a non-cash Grand Total discount into the rows (and the VAT)."""
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 228.0,
+                                     "base_discount_amount": 228.0})
+    assert [l["netTotal"] for l in doc["invoiceLines"]] == [900.0, 900.0]
+    assert doc["taxTotals"] == [{"taxType": "T1", "amount": 252.0}]
+    assert doc["extraDiscountAmount"] == 0
+    assert doc["totalAmount"] == 2052.0
 
 
 def test_grand_total_discount_on_a_credit_note_reduces_the_total(monkeypatch):
@@ -642,20 +686,20 @@ def test_grand_total_discount_on_a_credit_note_reduces_the_total(monkeypatch):
     totalAmount 1076 instead of 976, overstating the credit by twice the discount, and
     _abs_values then hid the negative sign so the document looked plausible.
     """
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_return": 1,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "is_return": 1,
                                      "discount_amount": -228.0, "base_discount_amount": -228.0})
     assert doc["extraDiscountAmount"] == 228.0
     assert doc["totalAmount"] == sum(l["total"] for l in doc["invoiceLines"]) - 228.0 == 2052.0
 
 
 def test_grand_total_discount_falls_back_to_discount_amount_times_rate(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 2.0,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 2.0,
                                      "conversion_rate": 50.0, "base_discount_amount": None})
     assert doc["extraDiscountAmount"] == 100.0
 
 
 def test_extra_discount_is_rounded(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 0.123456789,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 0.123456789,
                                      "base_discount_amount": 0.123456789})
     assert doc["extraDiscountAmount"] == 0.12346
 
@@ -783,3 +827,17 @@ def test_credit_note_document_totals_are_the_line_sums(monkeypatch):
     assert sum(ln["netTotal"] for ln in lines) == 450
     assert sum(ln["discount"][0]["amount"] for ln in lines) == 150
     assert all(ln["salesTotal"] - ln["discount"][0]["amount"] == ln["netTotal"] for ln in lines)
+
+
+def test_net_total_discount_without_show_discount_unit_value_times_qty_is_the_sales_total(monkeypatch):
+    """Review E-08: 3 units, 111.12 less a 11.12 Net Total discount: net 100.00, net_rate 33.33.
+    The unit value is base_net_amount / qty, so quantity x unitValue = salesTotal."""
+    inv = {"currency": "EGP", "discount_amount": 11.12, "apply_discount_on": "Net Total"}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    row = {"item_code": "X", "qty": 3.0, "net_rate": 33.33, "rate": 37.04, "base_amount": 111.12,
+           "net_amount": 100.0, "base_net_amount": 100.0, "base_price_list_rate": 37.04}
+    sales, net = _get_sales_and_net_totals(row)
+    unit = _get_item_unit_value(row).amountEGP
+    assert (sales, net) == (100.0, 100.0)
+    assert abs(unit * 3 - sales) < 1e-4

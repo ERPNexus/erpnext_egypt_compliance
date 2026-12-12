@@ -1,5 +1,41 @@
 import frappe
+from frappe import _
 from frappe.utils import flt, nowdate
+
+
+class MissingListPrice(frappe.ValidationError):
+    """A free row with no list price anywhere: its ETA document is held until the price is fixed
+    (owner decision #10); the invoice itself is never blocked."""
+
+    def __init__(self, item_code, price_list):
+        self.item_code, self.price_list = item_code, price_list
+        super().__init__(_("No list price for item {0} in price list {1}").format(item_code, price_list))
+
+
+def free_row_list_price(invoice: dict, item: dict, lookup) -> float:
+    """A free row's list price, in the PRICE LIST currency, resolved once per row (cached on the
+    row). An app's `eta_free_row_list_price` hook, fn(invoice, item) -> price or None, answers
+    first: a price it stamped at submit, so a later Item Price edit never changes a signed
+    document. Otherwise `lookup` (Item Price, on the posting date). None anywhere: MissingListPrice."""
+    if "_eta_list_price" not in item:
+        price = 0.0
+        for path in frappe.get_hooks("eta_free_row_list_price") or []:
+            price = flt(frappe.get_attr(path)(invoice, item))
+            if price:
+                break
+        if not price:
+            price = flt(
+                lookup(
+                    item,
+                    invoice.get("selling_price_list"),
+                    customer=invoice.get("customer"),
+                    on_date=invoice.get("posting_date"),
+                )
+            )
+        item["_eta_list_price"] = price
+    if not item["_eta_list_price"]:
+        raise MissingListPrice(item.get("item_code"), invoice.get("selling_price_list"))
+    return item["_eta_list_price"]
 
 
 def item_list_rate(item: dict, price_list: str | None, customer: str | None = None, on_date=None) -> float:
