@@ -656,16 +656,22 @@ def _has_document_discount() -> bool:
     return bool(INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"))
 
 
+def cash_discount(doc) -> bool:
+    """ERPNext keeps rows and taxes whole only for a cash/non-trade discount on the Grand Total
+    (taxes_and_totals.apply_discount_amount); every other document discount is spread into the rows."""
+    return doc.get("apply_discount_on") == "Grand Total" and bool(doc.get("is_cash_or_non_trade_discount"))
+
+
 def _net_total_discount() -> bool:
-    """A document discount applied on the Net Total (ERPNext's default, also an empty value):
-    ERPNext distributes it into the rows, so the lines carry it."""
-    return _has_document_discount() and (INVOICE_RAW_DATA.get("apply_discount_on") or "Net Total") == "Net Total"
+    """A document discount ERPNext spreads into the rows: Net Total, or Grand Total without the
+    cash flag. The rows' net_amount and the taxes already carry it, so the lines carry it too."""
+    return _has_document_discount() and not cash_discount(INVOICE_RAW_DATA)
 
 
 def get_extra_discount_amount() -> float:
-    """A document discount applied on the Grand Total comes after tax in ERPNext (rows and
-    taxes are not reduced). ETA's extraDiscountAmount is exactly that, in EGP."""
-    if not _has_document_discount() or INVOICE_RAW_DATA.get("apply_discount_on") != "Grand Total":
+    """A cash/non-trade discount on the Grand Total comes after tax in ERPNext (rows and taxes are
+    not reduced). ETA's extraDiscountAmount is exactly that, in EGP."""
+    if not _has_document_discount() or not cash_discount(INVOICE_RAW_DATA):
         return 0.0
     base = INVOICE_RAW_DATA.get("base_discount_amount")
     if base is None:

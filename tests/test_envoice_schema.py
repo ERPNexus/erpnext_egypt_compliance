@@ -605,8 +605,8 @@ def _invoice_env(monkeypatch, overrides):
          "base_net_amount": 1000.0, "base_amount": 1000.0, "item_name": code}
         for code in ("X", "Y")
     ]
-    if inv.get("apply_discount_on") == "Net Total" and inv.get("discount_amount"):
-        for row in inv["items"]:  # ERPNext's own distribution of a Net Total discount
+    if inv.get("discount_amount") and not einvoice_schema.cash_discount(inv):
+        for row in inv["items"]:  # ERPNext's own distribution of a Net Total (or non-cash Grand Total) discount
             row["net_amount"] = row["base_net_amount"] = row["net_rate"] = row["rate"] = 900.0
     _line_env(monkeypatch, inv)
     monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", True)
@@ -623,13 +623,23 @@ _TAX_XY = {"eta_tax_type": "T1", "eta_tax_sub_type": "V009",
 
 
 def test_grand_total_discount_is_extra_discount_after_tax(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 228.0,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 228.0,
                                      "base_discount_amount": 228.0})
     assert [l["netTotal"] for l in doc["invoiceLines"]] == [1000.0, 1000.0]
     assert doc["taxTotals"] == [{"taxType": "T1", "amount": 280.0}]
     assert doc["extraDiscountAmount"] == 228.0
     assert doc["totalAmount"] == 2052.0
     assert doc["netAmount"] == 2000.0
+
+
+def test_grand_total_discount_without_the_cash_flag_is_on_the_lines(monkeypatch):
+    """Review E-01: ERPNext spreads a non-cash Grand Total discount into the rows (and the VAT)."""
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 228.0,
+                                     "base_discount_amount": 228.0})
+    assert [l["netTotal"] for l in doc["invoiceLines"]] == [900.0, 900.0]
+    assert doc["taxTotals"] == [{"taxType": "T1", "amount": 252.0}]
+    assert doc["extraDiscountAmount"] == 0
+    assert doc["totalAmount"] == 2052.0
 
 
 def test_grand_total_discount_on_a_credit_note_reduces_the_total(monkeypatch):
@@ -642,20 +652,20 @@ def test_grand_total_discount_on_a_credit_note_reduces_the_total(monkeypatch):
     totalAmount 1076 instead of 976, overstating the credit by twice the discount, and
     _abs_values then hid the negative sign so the document looked plausible.
     """
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_return": 1,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "is_return": 1,
                                      "discount_amount": -228.0, "base_discount_amount": -228.0})
     assert doc["extraDiscountAmount"] == 228.0
     assert doc["totalAmount"] == sum(l["total"] for l in doc["invoiceLines"]) - 228.0 == 2052.0
 
 
 def test_grand_total_discount_falls_back_to_discount_amount_times_rate(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 2.0,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 2.0,
                                      "conversion_rate": 50.0, "base_discount_amount": None})
     assert doc["extraDiscountAmount"] == 100.0
 
 
 def test_extra_discount_is_rounded(monkeypatch):
-    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "discount_amount": 0.123456789,
+    doc = _invoice_env(monkeypatch, {"apply_discount_on": "Grand Total", "is_cash_or_non_trade_discount": 1, "discount_amount": 0.123456789,
                                      "base_discount_amount": 0.123456789})
     assert doc["extraDiscountAmount"] == 0.12346
 
