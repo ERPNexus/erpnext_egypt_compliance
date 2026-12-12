@@ -61,6 +61,8 @@ def cash_discount(doc) -> bool:
 # no list price, owner decision #10) and "Pending" (a return receipt, not sent yet, decision #11)
 HELD, PENDING = "Held", "Pending"
 NOT_TO_SEND = (HELD, PENDING)
+# eta_status of a receipt ETA accepted: a bulk run never sends it again
+ALREADY_SENT = ("Submitted", "Valid")
 
 
 def hold(doc, status: str, error=None, write: bool = False) -> None:

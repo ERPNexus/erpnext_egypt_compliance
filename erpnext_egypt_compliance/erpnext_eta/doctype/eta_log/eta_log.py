@@ -47,7 +47,10 @@ class ETALog(Document):
         self.save()
 
     def process_documents(self, eta_response):
-        internal_id_key = "internalId" if self.from_doctype == "Sales Invoice" else "receiptNumber"
+        # an e-receipt answer names its documents by receiptNumber (a POS Invoice, or a Sales Invoice
+        # sold at a POS profile); an e-invoice answer by internalId
+        receipts = bool(self.pos_profile) or self.from_doctype != "Sales Invoice"
+        internal_id_key = "receiptNumber" if receipts else "internalId"
         child_rows = frappe._dict({row.reference_document: row for row in self.get("documents", default=[])})
 
         for doc in eta_response.get("acceptedDocuments", []):
@@ -78,14 +81,12 @@ class ETALog(Document):
                 "eta_status": eta_status,
             }
         else:
-            fields = {
-                "custom_eta_uuid": doc.get("uuid"),
-                "custom_eta_hash_key": doc.get("hashKey"),
-                "custom_eta_long_id": doc.get("longId"),
-                "custom_eta_submission_id": submission_id,
-                "custom_eta_status": eta_status,
-            }
-        frappe.db.set_value(self.from_doctype, docname, fields)
+            # a POS Invoice has only eta_status (this app's fixture); the uuid and long id stay in the
+            # log's row
+            fields = {"eta_status": eta_status}
+        fields = {k: v for k, v in fields.items() if frappe.db.has_column(self.from_doctype, k)}
+        if fields:
+            frappe.db.set_value(self.from_doctype, docname, fields)
 
     @frappe.whitelist()
     def get_submission_status(self):
@@ -131,7 +132,7 @@ class ETALog(Document):
         submitter = EReceiptSubmitter(connector)
         for doc in self.documents:
             eta_response = submitter.get_receipt_status(doc.uuid)
-            fieldname = "eta_status" if doc.reference_doctype == "Sales Invoice" else "custome_eta_status"
+            fieldname = "eta_status"  # Sales Invoice and POS Invoice both have it (was a misspelt column)
             if isinstance(eta_response, dict):
                 if eta_response.get("receipt", {}).get("status"):
                     receipt_status = eta_response["receipt"]["status"]
