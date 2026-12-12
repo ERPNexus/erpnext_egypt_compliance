@@ -13,7 +13,8 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 from erpnext_egypt_compliance.erpnext_eta.doctype.eta_log.einvoice_logging_utils import submit_einvoice_feedback_logger, submit_einvoice_background_logger
 from erpnext_egypt_compliance.erpnext_eta.utils import get_company_eta_connector
 from erpnext_egypt_compliance.erpnext_eta.einvoice_submitter import EInvoiceSubmitter
-from frappe.utils import add_days, nowdate
+from frappe.query_builder.functions import CombineDatetime, IfNull
+from frappe.utils import add_days, add_to_date, getdate, now_datetime, nowdate
 
 # ETA refuses a document issued more than 7 days ago (SDK: document validation, dateTimeIssued);
 # a connector's E-Invoice Submission Grace Period (hours) narrows it
@@ -60,10 +61,36 @@ def fetch_eta_status(docname):
     return update_eta_docstatus(connector, docname)
     
 
+def _batch_candidates(company, window, delay):
+    """Signed, unsent invoices of the company posted inside ETA's issuance window and past the
+    connector's delay, the oldest first. Both cutoffs are in the query (final review m3), so
+    invoices outside them never take the batch's places."""
+    si = frappe.qb.DocType("Sales Invoice")
+    posted = CombineDatetime(si.posting_date, si.posting_time)
+    now = now_datetime()
+    oldest = add_to_date(now, hours=-window)
+    query = (
+        frappe.qb.from_(si)
+        .select(si.name)
+        .where(
+            (si.company == company)
+            & (si.docstatus == 1)
+            & (IfNull(si.eta_signature, "") != "")
+            & (IfNull(si.eta_status, "") == "")
+            & (IfNull(si.eta_submission_id, "") == "")
+            & (si.posting_date >= getdate(oldest))  # the date index; the exact cut is next
+            & (posted >= oldest)
+        )
+        .orderby(si.posting_date)
+        .orderby(si.posting_time)
+    )
+    if delay and delay > 0:
+        query = query.where(posted <= add_to_date(now, hours=-delay))
+    return query.run(pluck=True)
+
+
 def get_batch_invoices(company):
     try:
-        
-        einvoices=[]
         connector = get_company_eta_connector(company, throw_if_no_connector=False)
         if not connector:
             return
@@ -71,50 +98,37 @@ def get_batch_invoices(company):
         if connector.submission_mode=="Manual":
             return
 
-        batch_size=connector.eta_batch_size or 10
-        window = _issuance_window_hours(connector)
+        batch_size = connector.eta_batch_size or 10
         # not only today's: an invoice held for a missing gift price and released on a later day is
-        # sent while ETA still accepts it, the oldest first
-        docs = frappe.get_all(
-            "Sales Invoice",
-            filters=[
-                ["company", "=", company],
-                ["eta_signature", "!=", ""],
-                ["docstatus", "=", 1],
-                ["eta_status", "=", ""],
-                ["eta_submission_id", "=", ""],
-                ["posting_date", ">=", add_days(nowdate(), -int(-(-window // 24)))],
-            ],
-            order_by="posting_date asc, posting_time asc",
-            pluck="name",
-            limit=batch_size,
-        )
+        # sent while ETA still accepts it, the oldest first. Only names, inside the window: the
+        # loop below takes the first batch_size that build, so failing ones never stall the batch.
+        docs = _batch_candidates(company, _issuance_window_hours(connector), connector.delay_in_hours)
+    except Exception:
+        frappe.log_error(title="Auto Submission Error", message=frappe.get_traceback())
+        return
 
-        for docname in docs:
-            submit_inv = True
-            time_diff = get_eta_inv_datetime_diff(docname)
-            
-            if connector.delay_in_hours > 0:
-                if time_diff < connector.delay_in_hours:
-                    submit_inv = False
-            if time_diff > window:
-                submit_inv = False  # past ETA's issuance window: ETA would reject it
+    einvoices = []
+    for docname in docs:
+        if len(einvoices) >= batch_size:
+            break
+        try:
+            einvoices.append(get_invoice_asjson(docname, as_dict=True))
+        except Exception:
+            # one invoice that cannot be built is logged and skipped: the rest still go out
+            frappe.log_error(
+                title="Auto Submission Error",
+                message=frappe.get_traceback(),
+                reference_doctype="Sales Invoice",
+                reference_name=docname,
+            )
 
-            # if connector.enable_eta_grace_period_validation and time_diff > connector.einvoice_submission_grace_period:
-            #     submit_inv = False
+    if not einvoices:
+        frappe.logger().info(f"No invoices to submit for {company}")
+        return
 
-            if submit_inv:
-                inv = get_invoice_asjson(docname, as_dict=True)
-                einvoices.append(inv)
-
-        if not einvoices:
-            frappe.logger().info(f"No invoices to submit for {company}")
-            return  
-        
-        submit_einvoice_background_logger(einvoices, connector , submitted_by="Agent")
-               
-                 
-    except Exception as e:
+    try:
+        submit_einvoice_background_logger(einvoices, connector, submitted_by="Agent")
+    except Exception:
         frappe.log_error(title="Auto Submission Error", message=frappe.get_traceback())
         
 
