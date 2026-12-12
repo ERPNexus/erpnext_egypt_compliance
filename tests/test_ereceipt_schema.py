@@ -502,3 +502,37 @@ def test_withholding_is_subtracted_and_keeps_its_type(monkeypatch):
     m = ereceipt_schema._get_item_metrics(row)
     assert [(t.taxType, t.subType, t.amount) for t in m["taxable_items"]] == [("T1", "V009", 14), ("T4", "W010", 1)]
     assert m["item_total"] == 113
+
+
+def test_any_eta_sub_type_of_the_tax_tables_is_accepted(monkeypatch):
+    """E-05 must not refuse a receipt whose tax row has another ETA type (T2 table tax, Tbl01)."""
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row])
+    ereceipt_schema.POS_INVOICE_RAW_DATA["taxes"] = [
+        frappe._dict(eta_tax_type="T2", eta_tax_sub_type="Tbl01", item_wise_tax_detail=json.dumps({"X": [5, 0]})),
+    ]
+    m = ereceipt_schema._get_item_metrics(row)
+    assert [(t.taxType, t.subType, t.amount) for t in m["taxable_items"]] == [("T2", "Tbl01", 5)]
+    with pytest.raises(Exception):
+        ereceipt_schema.SingleTaxableItems(taxType="T1", subType="NOPE", amount=1, rate=1)
+
+
+def test_a_priceless_gift_on_submit_ereceipt_holds_and_alerts(monkeypatch):
+    """Owner decision #10 on the receipt path: not an Error Log only. Sales Invoice: Held + alert;
+    POS Invoice (no eta_status field): the alert alone."""
+    from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+
+    def missing(*a, **k):
+        raise MissingListPrice("X", "PL")
+
+    written, told = [], []
+    monkeypatch.setattr(ereceipt_schema, "check_invoice_permission", lambda *a, **k: None)
+    monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: 0)
+    monkeypatch.setattr(frappe.db, "set_value", lambda dt, dn, f, v, **k: written.append((dt, f, v)))
+    monkeypatch.setattr(ereceipt_schema, "build_erceipt_json", missing)
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: ["h"] if name == "eta_document_held" else [])
+    monkeypatch.setattr(frappe, "get_attr", lambda p: lambda doc, e: told.append((doc.doctype, e.item_code)))
+    ereceipt_schema.submit_ereceipt("SINV-1", "P", "Sales Invoice")
+    ereceipt_schema.submit_ereceipt("POS-1", "P", "POS Invoice")
+    assert written == [("Sales Invoice", "eta_status", "Held")]
+    assert told == [("Sales Invoice", "X"), ("POS Invoice", "X")]

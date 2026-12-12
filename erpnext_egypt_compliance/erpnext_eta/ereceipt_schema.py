@@ -1,6 +1,8 @@
 import collections
+import functools
 import hashlib
 import json
+import os
 from datetime import datetime
 from typing import Dict, List, Optional
 from uuid import uuid4
@@ -12,8 +14,14 @@ from pydantic import BaseModel, Field, conint, validator
 
 from frappe.utils import flt
 
-from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, free_row_list_price, item_list_rate
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import (
+    MissingListPrice,
+    apply_line_hooks,
+    free_row_list_price,
+    item_list_rate,
+)
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    HELD,
     PENDING,
     cash_discount,
     check_invoice_permission,
@@ -87,6 +95,14 @@ class SingleExtraReceiptDiscountData(BaseModel):
     description: str
 
 
+@functools.cache
+def _eta_sub_types() -> list:
+    """The ETA sub type codes (non-group rows of fixtures/eta_tax_type.json)."""
+    path = os.path.join(os.path.dirname(__file__), "..", "fixtures", "eta_tax_type.json")
+    with open(path) as f:
+        return [row["name"] for row in json.load(f) if not row.get("is_group")]
+
+
 class SingleTaxableItems(BaseModel):
     taxType: str = Field(..., description="Tax type.")
     amount: float = Field(default=0.0)
@@ -127,8 +143,8 @@ class SingleTaxableItems(BaseModel):
             "V009",
             "V010",
         ]
-        # withholding (T4) sub types W001-W016 (fixtures/eta_tax_type.json), review E-05
-        allowed_sub_types += [f"W{n:03d}" for n in range(1, 17)]
+        # review E-05: a row's own ETA type is sent, so every sub type of ETA's tables is allowed
+        allowed_sub_types += _eta_sub_types()
         if value not in allowed_sub_types:
             raise ValueError(f"Invalid sub type. Allowed types are {allowed_sub_types}")
         return value
@@ -440,6 +456,10 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
         if connector:
             eta_submitter = EReceiptSubmitter(connector)
             processed_docs = eta_submitter.submit_ereceipt(ereceipt.model_dump(exclude_none=True), doctype)
+    except MissingListPrice as e:
+        # owner decision #10: held, and the apps are told (only Sales Invoice has eta_status)
+        fields = frappe.db.get_value(doctype, docname, ["company", "customer", "customer_name"], as_dict=True)
+        hold(frappe._dict(fields or {}, doctype=doctype, name=docname), HELD, e, write=doctype == "Sales Invoice")
     except Exception as e:
         frappe.log_error(title="Submit E-Receipt", message=e, reference_doctype="POS Invoice", reference_name=docname)
         if raise_throw:
