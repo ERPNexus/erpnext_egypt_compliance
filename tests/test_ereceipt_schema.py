@@ -460,3 +460,45 @@ def test_built_receipt_sends_the_discount_totals_and_hashes_what_it_sends(monkey
     assert receipt["header"]["currency"] == "EGP"
     unhashed = {**receipt, "header": {**receipt["header"], "uuid": ""}}  # hashed with an empty uuid
     assert receipt["header"]["uuid"] == ereceipt_schema.validate_and_generate_uuid(unhashed)
+
+
+# --- review E-04: a cash/non-trade Grand Total discount on a receipt ---------------------------
+
+
+def test_a_cash_grand_total_discount_is_the_extra_receipt_discount(monkeypatch):
+    """ERPNext leaves rows and VAT whole for a cash discount: 100 + 14 - 10 = 104."""
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row], 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(
+        apply_discount_on="Grand Total", is_cash_or_non_trade_discount=1, discount_amount=10, base_discount_amount=10
+    )
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    lines = ereceipt_schema.get_pos_receipt_item_data()
+    totals = ereceipt_schema._receipt_totals(lines)
+    assert totals["totalAmount"] == 104
+    assert [d.amount for d in totals["extraReceiptDiscountData"]] == [10]
+
+
+def test_a_spread_discount_is_never_an_extra_receipt_discount(monkeypatch):
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row], 14)
+    ereceipt_schema.POS_INVOICE_RAW_DATA.update(apply_discount_on="Grand Total", discount_amount=10)
+    monkeypatch.setattr(frappe, "get_hooks", lambda *a, **k: [])
+    totals = ereceipt_schema._receipt_totals(ereceipt_schema.get_pos_receipt_item_data())
+    assert "extraReceiptDiscountData" not in totals and totals["totalAmount"] == 114
+
+
+# --- review E-05: each tax row keeps its ETA type; withholding (T4) is subtracted --------------
+
+
+def test_withholding_is_subtracted_and_keeps_its_type(monkeypatch):
+    row = _row(net_rate=100, net_amount=100, discount_amount=0, qty=1)
+    _setup(monkeypatch, [row])
+    ereceipt_schema.POS_INVOICE_RAW_DATA["taxes"] = [
+        frappe._dict(eta_tax_type="T1", eta_tax_sub_type="V009", item_wise_tax_detail=json.dumps({"X": [14, 0]})),
+        frappe._dict(eta_tax_type="T4", eta_tax_sub_type="W010", item_wise_tax_detail=json.dumps({"X": [1, 0]})),
+        frappe._dict(disable_eta=1, eta_tax_type="T1", item_wise_tax_detail=json.dumps({"X": [5, 0]})),
+    ]
+    m = ereceipt_schema._get_item_metrics(row)
+    assert [(t.taxType, t.subType, t.amount) for t in m["taxable_items"]] == [("T1", "V009", 14), ("T4", "W010", 1)]
+    assert m["item_total"] == 113

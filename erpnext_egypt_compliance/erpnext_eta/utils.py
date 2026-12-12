@@ -51,6 +51,12 @@ def eta_round(_value: float, decimal: int = 5) -> float:
 
 INVOICE_DOCTYPES = ("Sales Invoice", "POS Invoice")
 
+
+def cash_discount(doc) -> bool:
+	"""ERPNext keeps rows and taxes whole only for a cash/non-trade discount on the Grand Total
+	(taxes_and_totals.apply_discount_amount); every other document discount is spread into the rows."""
+	return doc.get("apply_discount_on") == "Grand Total" and bool(doc.get("is_cash_or_non_trade_discount"))
+
 # eta_status of a document that is not to be signed, sent or nagged about: "Held" (a free row with
 # no list price, owner decision #10) and "Pending" (a return receipt, not sent yet, decision #11)
 HELD, PENDING = "Held", "Pending"

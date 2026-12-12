@@ -9,6 +9,7 @@ from pydantic import BaseModel, validator, Field, root_validator
 import frappe
 from frappe import _
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    cash_discount,
     eta_datetime_issued_format,
     validate_allowed_values,
     eta_round,
@@ -644,12 +645,6 @@ def _has_document_discount() -> bool:
     return bool(INVOICE_RAW_DATA.get("discount_amount") or INVOICE_RAW_DATA.get("additional_discount_percentage"))
 
 
-def cash_discount(doc) -> bool:
-    """ERPNext keeps rows and taxes whole only for a cash/non-trade discount on the Grand Total
-    (taxes_and_totals.apply_discount_amount); every other document discount is spread into the rows."""
-    return doc.get("apply_discount_on") == "Grand Total" and bool(doc.get("is_cash_or_non_trade_discount"))
-
-
 def _net_total_discount() -> bool:
     """A document discount ERPNext spreads into the rows: Net Total, or Grand Total without the
     cash flag. The rows' net_amount and the taxes already carry it, so the lines carry it too."""
@@ -715,18 +710,27 @@ def _get_item_unit_value(_item_data: Dict):
     free_rate = 0.0
     if free:
         base_list_rate, free_rate = free
+    # review E-08: under a spread document discount salesTotal is base_net_amount, so the unit
+    # value is base_net_amount / qty (5 decimals), never the cent-rounded net_rate
+    spread_unit = None
+    if not base_list_rate and _net_total_discount() and _item_data.get("qty"):
+        base_net = _item_data.get("base_net_amount")
+        if base_net is not None:
+            spread_unit = round(abs(base_net / _item_data["qty"]), 5)
 
     if INVOICE_RAW_DATA.get("currency") == "EGP":
         return Value(
             currencySold="EGP",
-            amountEGP=base_list_rate if base_list_rate else _item_data.get("net_rate"),
+            amountEGP=base_list_rate if base_list_rate else (spread_unit or _item_data.get("net_rate")),
         )
 
     else:
         currency_sold = INVOICE_RAW_DATA.get("currency")
         currency_exchange_rate = _exchange_rate = INVOICE_RAW_DATA.get("conversion_rate")
         list_rate = free_rate or ((_item_data.get("price_list_rate") or 0.0) if SHOW_DISCOUNT else 0.0)
-        amount_egp = base_list_rate if base_list_rate else (_item_data.get("net_rate") * (_exchange_rate or 1))
+        amount_egp = base_list_rate if base_list_rate else (
+            spread_unit or _item_data.get("net_rate") * (_exchange_rate or 1)
+        )
         amount_sold = list_rate if list_rate else _item_data.get("rate")
 
         return Value(

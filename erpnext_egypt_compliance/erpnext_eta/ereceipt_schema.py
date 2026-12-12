@@ -15,6 +15,7 @@ from frappe.utils import flt
 from erpnext_egypt_compliance.erpnext_eta.line_hooks import apply_line_hooks, free_row_list_price, item_list_rate
 from erpnext_egypt_compliance.erpnext_eta.utils import (
     PENDING,
+    cash_discount,
     check_invoice_permission,
     eta_datetime_issued_format,
     hold,
@@ -126,6 +127,8 @@ class SingleTaxableItems(BaseModel):
             "V009",
             "V010",
         ]
+        # withholding (T4) sub types W001-W016 (fixtures/eta_tax_type.json), review E-05
+        allowed_sub_types += [f"W{n:03d}" for n in range(1, 17)]
         if value not in allowed_sub_types:
             raise ValueError(f"Invalid sub type. Allowed types are {allowed_sub_types}")
         return value
@@ -321,7 +324,7 @@ class Receipt(BaseModel):
     totalSales: float
     totalCommercialDiscount: Optional[float] = None
     totalItemsDiscount: Optional[float] = None
-    # extraReceiptDiscountData: List[SingleExtraReceiptDiscountData]
+    extraReceiptDiscountData: Optional[List[SingleExtraReceiptDiscountData]] = None
     netAmount: float
     # feesAmount: float
     totalAmount: float
@@ -555,7 +558,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
     taxable_items = []
     if POS_INVOICE_RAW_DATA.get("taxes"):
         for tax in POS_INVOICE_RAW_DATA.get("taxes"):
-            # TODO: Hardcoded, Type: T1, SubType: V009, amount=_get_tax_amount()
+            if tax.get("disable_eta"):
+                continue
             item_wise_tax_detail_asjson = json.loads(tax.item_wise_tax_detail)
             items_tax_detail_list = ItemWiseTaxDetails(data=item_wise_tax_detail_asjson)
 
@@ -570,8 +574,8 @@ def _get_taxable_items(_item: dict) -> List[SingleTaxableItems]:
             )
             taxable_items.append(
                 SingleTaxableItems(
-                    taxType="T1",
-                    subType="V001",
+                    taxType=tax.get("eta_tax_type") or "T1",
+                    subType=tax.get("eta_tax_sub_type") or "V001",
                     amount=amount,
                     rate=item_tax_detail[0],
                 )
@@ -634,7 +638,8 @@ def _line_amounts(_item: dict, unit_price: float, net_sale: float, items_discoun
     net_sale = flt(net_sale, 5)
     commercial = flt(total_sale - net_sale, 5)
     if taxable_items:
-        item_total = net_sale + sum(tax.amount for tax in taxable_items)
+        # withholding (T4) is taken off the line total, every other tax is added
+        item_total = net_sale + sum(-t.amount if t.taxType == "T4" else t.amount for t in taxable_items)
     else:
         # No tax rows: the row's own rate if it has one, otherwise no tax.
         item_total = net_sale * (1 + (_item.get("tax_rate") or 0) / 100)
@@ -754,6 +759,13 @@ def _receipt_totals(item_data: List[SingleItemData]) -> Dict:
     items = s(d.amount for i in item_data for d in i.itemDiscountData or [])
     if commercial:
         totals["totalCommercialDiscount"] = commercial
+    if cash_discount(POS_INVOICE_RAW_DATA):
+        # review E-04: ERPNext kept rows and VAT whole; the discount comes off the total once
+        extra = abs(flt(POS_INVOICE_RAW_DATA.get("base_discount_amount")
+                        or flt(POS_INVOICE_RAW_DATA.get("discount_amount")) * _conversion_rate()))
+        if extra:
+            totals["extraReceiptDiscountData"] = [SingleExtraReceiptDiscountData(amount=extra, description="Discount")]
+            totals["totalAmount"] = flt(totals["totalAmount"] - extra, 5)
     if items:
         totals["totalItemsDiscount"] = items
     return totals

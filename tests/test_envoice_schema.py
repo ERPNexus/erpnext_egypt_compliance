@@ -827,3 +827,17 @@ def test_credit_note_document_totals_are_the_line_sums(monkeypatch):
     assert sum(ln["netTotal"] for ln in lines) == 450
     assert sum(ln["discount"][0]["amount"] for ln in lines) == 150
     assert all(ln["salesTotal"] - ln["discount"][0]["amount"] == ln["netTotal"] for ln in lines)
+
+
+def test_net_total_discount_without_show_discount_unit_value_times_qty_is_the_sales_total(monkeypatch):
+    """Review E-08: 3 units, 111.12 less a 11.12 Net Total discount: net 100.00, net_rate 33.33.
+    The unit value is base_net_amount / qty, so quantity x unitValue = salesTotal."""
+    inv = {"currency": "EGP", "discount_amount": 11.12, "apply_discount_on": "Net Total"}
+    monkeypatch.setattr(einvoice_schema, "INVOICE_RAW_DATA", inv)
+    monkeypatch.setattr(einvoice_schema, "SHOW_DISCOUNT", False)
+    row = {"item_code": "X", "qty": 3.0, "net_rate": 33.33, "rate": 37.04, "base_amount": 111.12,
+           "net_amount": 100.0, "base_net_amount": 100.0, "base_price_list_rate": 37.04}
+    sales, net = _get_sales_and_net_totals(row)
+    unit = _get_item_unit_value(row).amountEGP
+    assert (sales, net) == (100.0, 100.0)
+    assert abs(unit * 3 - sales) < 1e-4
