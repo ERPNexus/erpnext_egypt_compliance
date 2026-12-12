@@ -13,7 +13,15 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
 from erpnext_egypt_compliance.erpnext_eta.doctype.eta_log.einvoice_logging_utils import submit_einvoice_feedback_logger, submit_einvoice_background_logger
 from erpnext_egypt_compliance.erpnext_eta.utils import get_company_eta_connector
 from erpnext_egypt_compliance.erpnext_eta.einvoice_submitter import EInvoiceSubmitter
-from frappe.utils import nowdate
+from frappe.utils import add_days, nowdate
+
+# ETA refuses a document issued more than 7 days ago (SDK: document validation, dateTimeIssued);
+# a connector's E-Invoice Submission Grace Period (hours) narrows it
+ETA_ISSUANCE_DAYS = 7
+
+
+def _issuance_window_hours(connector) -> float:
+    return connector.get("einvoice_submission_grace_period") or ETA_ISSUANCE_DAYS * 24
 
 @frappe.whitelist()
 def download_eta_inv_json(docname):
@@ -64,6 +72,9 @@ def get_batch_invoices(company):
             return
 
         batch_size=connector.eta_batch_size or 10
+        window = _issuance_window_hours(connector)
+        # not only today's: an invoice held for a missing gift price and released on a later day is
+        # sent while ETA still accepts it, the oldest first
         docs = frappe.get_all(
             "Sales Invoice",
             filters=[
@@ -72,8 +83,9 @@ def get_batch_invoices(company):
                 ["docstatus", "=", 1],
                 ["eta_status", "=", ""],
                 ["eta_submission_id", "=", ""],
-                ["posting_date", "=", nowdate()],  # ✅ only today's invoices
+                ["posting_date", ">=", add_days(nowdate(), -int(-(-window // 24)))],
             ],
+            order_by="posting_date asc, posting_time asc",
             pluck="name",
             limit=batch_size,
         )
@@ -85,6 +97,8 @@ def get_batch_invoices(company):
             if connector.delay_in_hours > 0:
                 if time_diff < connector.delay_in_hours:
                     submit_inv = False
+            if time_diff > window:
+                submit_inv = False  # past ETA's issuance window: ETA would reject it
 
             # if connector.enable_eta_grace_period_validation and time_diff > connector.einvoice_submission_grace_period:
             #     submit_inv = False
