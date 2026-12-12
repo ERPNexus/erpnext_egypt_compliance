@@ -109,6 +109,7 @@ fixtures = [
                     "Sales Invoice Item-eta_uom",
                     "Sales Invoice-eta_details",
                     "Sales Invoice-eta_status",
+                    "POS Invoice-eta_status",  # a van e-receipt held for a gift price (owner #10)
                     "Sales Invoice-eta_submission_id",
                     "Sales Invoice-eta_uuid",
                     # "Sales Invoice-signature_status",

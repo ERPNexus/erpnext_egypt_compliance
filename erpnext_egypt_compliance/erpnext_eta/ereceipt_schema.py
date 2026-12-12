@@ -445,21 +445,36 @@ def download_eta_ereceipt_json(docname, file_content):
 def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     """Submit the POS E-Receipt to the API."""
     check_invoice_permission(docname, "write", doctype)
+    # Sales Invoice always has eta_status; POS Invoice has it from this app's fixture (final review M2)
+    has_status = frappe.db.has_column(doctype, "eta_status")
     if frappe.db.get_value(doctype, docname, "is_return"):
         # owner decision #11: tracked as pending until return receipts (type r) exist
-        if doctype == "Sales Invoice":  # the only one with an eta_status field
+        if has_status:
             hold(frappe._dict(doctype=doctype, name=docname), PENDING, write=True)
         return
+    fields = ["company", "customer", "customer_name"] + (["eta_status"] if has_status else [])
+    doc = frappe._dict(frappe.db.get_value(doctype, docname, fields, as_dict=True) or {}, doctype=doctype, name=docname)
     try:
         ereceipt = build_erceipt_json(docname, doctype)
+        if doc.get("eta_status") == HELD:  # its price came in another way: no longer held
+            frappe.db.set_value(doctype, docname, "eta_status", "", update_modified=False)
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
         if connector:
             eta_submitter = EReceiptSubmitter(connector)
             processed_docs = eta_submitter.submit_ereceipt(ereceipt.model_dump(exclude_none=True), doctype)
     except MissingListPrice as e:
-        # owner decision #10: held, and the apps are told (only Sales Invoice has eta_status)
-        fields = frappe.db.get_value(doctype, docname, ["company", "customer", "customer_name"], as_dict=True)
-        hold(frappe._dict(fields or {}, doctype=doctype, name=docname), HELD, e, write=doctype == "Sales Invoice")
+        # owner decision #10: the sale stands, only its e-receipt is held. The apps are told once, when
+        # it first becomes held: a click or a bulk run on a held receipt alerts nobody again.
+        if doc.get("eta_status") != HELD:
+            hold(doc, HELD, e, write=has_status)
+        if raise_throw:
+            frappe.msgprint(
+                _("This e-receipt is on hold because the free item {0} has no list price. It can be sent once its price is added").format(
+                    frappe.db.get_value("Item", e.item_code, "item_name") or e.item_code
+                ),
+                title=_("e-Receipt on hold"),
+                indicator="orange",
+            )
     except Exception as e:
         frappe.log_error(title="Submit E-Receipt", message=e, reference_doctype="POS Invoice", reference_name=docname)
         if raise_throw:
