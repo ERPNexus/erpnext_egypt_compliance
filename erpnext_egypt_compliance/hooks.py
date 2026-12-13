@@ -17,7 +17,13 @@ doctype_js = {
 	"Sales Taxes and Charges Template": "erpnext_eta/public/js/sales_taxes_and_charges_template.js",
 }
 
+# Extension point (the app registers none itself): another app may add
+#   eta_invoice_line = ["its.dotted.path"]
+# called as fn(invoice, item, line) for every invoice line; see erpnext_eta/line_hooks.py.
 doc_events = {
+    "Company": {
+        "validate": "erpnext_egypt_compliance.erpnext_eta.company.validate_eta_activity_code",
+    },
     "Sales Invoice": {
         "before_submit": "erpnext_egypt_compliance.erpnext_eta.pre_validation.validate_eta_before_submit",
     },
@@ -103,6 +109,7 @@ fixtures = [
                     "Sales Invoice Item-eta_uom",
                     "Sales Invoice-eta_details",
                     "Sales Invoice-eta_status",
+                    "POS Invoice-eta_status",  # a van e-receipt held for a gift price (owner #10)
                     "Sales Invoice-eta_submission_id",
                     "Sales Invoice-eta_uuid",
                     # "Sales Invoice-signature_status",

@@ -179,8 +179,10 @@ class EReceiptSubmitter:
         eta_log.submission_id = eta_response.get("submissionId")
         eta_log.submission_summary = summary_message
         eta_log.submission_status = submission_status
+        # each accepted receipt is marked sent ("Submitted") on its invoice and in the log's rows, so a
+        # bulk run does not send it again
+        eta_log.process_documents(eta_response)
         eta_log.save()
-        eta_log.process_documents(eta_response, doctype, eta_log)
 
     def _handle_error_response(self, eta_response, initial_eta_log):
         """

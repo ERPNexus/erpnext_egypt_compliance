@@ -3,7 +3,8 @@ from frappe import _
 from pydantic import ValidationError
 from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import get_invoice_asjson
 from frappe.utils import getdate, nowdate
-from erpnext_egypt_compliance.erpnext_eta.utils import get_company_eta_connector
+from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
+from erpnext_egypt_compliance.erpnext_eta.utils import HELD, PENDING, get_company_eta_connector, hold
 
 def validate_eta_before_submit(doc, method=None):
     """
@@ -50,6 +51,9 @@ def validate_eta_before_submit(doc, method=None):
 
     try:
         get_invoice_asjson(doc.name,as_dict=True)
+
+    except MissingListPrice as e:
+        hold(doc, HELD, e)  # owner decision #10: the sale goes through, only its ETA document waits
 
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
@@ -149,10 +153,11 @@ def _get_eta_pos_connector_for_profile(pos_profile, throw_if_missing=False):
         return None
 
     try:
-        # ETA POS Connector is directly linked to POS Profile (unique 1:1 relationship)
+        # ETA POS Connector is directly linked to POS Profile (unique 1:1 relationship). It has no
+        # "disabled" field: filtering on one failed every lookup (an Error Log on each shift close)
         connector_name = frappe.get_value(
             "ETA POS Connector",
-            filters={"pos_profile": pos_profile, "disabled": 0},
+            filters={"pos_profile": pos_profile},
             fieldname="name"
         )
 
@@ -181,8 +186,14 @@ def _validate_ereceipt_before_submit(doc):
     """
     from erpnext_egypt_compliance.erpnext_eta.ereceipt_schema import build_erceipt_json
 
+    if doc.get("is_return"):
+        hold(doc, PENDING)  # owner decision #11: tracked until return receipts (type r) exist
+        return
+
     try:
         build_erceipt_json(doc.name, doctype=doc.doctype)
+    except MissingListPrice as e:
+        hold(doc, HELD, e)
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
         frappe.throw(
