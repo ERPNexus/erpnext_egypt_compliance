@@ -473,8 +473,10 @@ def get_issuer():
 def get_receiver():
     """Get the invoice receiver."""
     customer = frappe.get_doc("Customer", INVOICE_RAW_DATA.get("customer")).as_dict()
-    customer_type = customer.get("eta_receiver_type", "P")
-    customer_id = customer.get("tax_id", "").replace("-", "")
+    customer_type = customer.get("eta_receiver_type") or "P"
+    # a shop with no Tax ID has tax_id None (not missing): sent as a person with no id (ETA allows it
+    # under the threshold checked below)
+    customer_id = (customer.get("tax_id") or "").replace("-", "")
 
     # TODO Investigate a better pydantic way to do this validation
     if customer_type == "B":
@@ -494,24 +496,15 @@ def get_receiver():
             title=_("ETA Validation"),
         )
 
-    eta_receiver = Receiver(
-        type=customer_type,
-        id=customer.get("tax_id"),
-        name=customer.get("customer_name"),
-        address=ReceiverAddress(
-            country="EG",
-            governate="Egypt",
-            regionCity="EG City",
-            street="Street 1",
-            buildingNumber="B0",
-            # postalCode=POS_INVOICE_RAW_DATA.get("postal_code"),
-            # floor=POS_INVOICE_RAW_DATA.get("floor"),
-            # room=POS_INVOICE_RAW_DATA.get("room"),
-            # landmark=POS_INVOICE_RAW_DATA.get("landmark"),
-            # additionalInformation=POS_INVOICE_RAW_DATA.get("additional_information"),
-        )
+    # no primary address (a person may have none): ETA's placeholder address, as before
+    address = ReceiverAddress(
+        country="EG",
+        governate="Egypt",
+        regionCity="EG City",
+        street="Street 1",
+        buildingNumber="B0",
     )
-    
+
     customer_address_name = customer.get("customer_primary_address")
     if customer_type == "F" and not customer_address_name:
         frappe.throw(

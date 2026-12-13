@@ -153,10 +153,11 @@ def _get_eta_pos_connector_for_profile(pos_profile, throw_if_missing=False):
         return None
 
     try:
-        # ETA POS Connector is directly linked to POS Profile (unique 1:1 relationship)
+        # ETA POS Connector is directly linked to POS Profile (unique 1:1 relationship). It has no
+        # "disabled" field: filtering on one failed every lookup (an Error Log on each shift close)
         connector_name = frappe.get_value(
             "ETA POS Connector",
-            filters={"pos_profile": pos_profile, "disabled": 0},
+            filters={"pos_profile": pos_profile},
             fieldname="name"
         )
 
