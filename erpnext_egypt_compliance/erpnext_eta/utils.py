@@ -65,16 +65,31 @@ NOT_TO_SEND = (HELD, PENDING)
 ALREADY_SENT = ("Submitted", "Valid")
 
 
-def hold(doc, status: str, error=None, write: bool = False) -> None:
+# why a document is held (eta_hold_reason): a free row with no list price, or a shop with incomplete tax data
+GIFT_PRICE, RECEIVER = "gift_price", "receiver"
+
+
+def hold(doc, status: str, error=None, write: bool = False, reason: str | None = None) -> None:
 	"""Mark the ETA document held or pending (the invoice itself stays submitted). In before_submit
-	the field is saved with the document; `write` stores it on an already submitted one. On a hold,
-	every app's `eta_document_held` hook, fn(doc, error), is told (MODAR alerts the accountant)."""
+	the field is saved with the document; `write` stores it on an already submitted one. `reason` says
+	why it is held (GIFT_PRICE or RECEIVER). On a hold with an error, every app's `eta_document_held`
+	hook, fn(doc, error), is told (MODAR alerts the accountant)."""
 	if write:
 		frappe.db.set_value(doc.doctype, doc.name, "eta_status", status, update_modified=False)
+		if frappe.db.has_column(doc.doctype, "eta_hold_reason"):
+			frappe.db.set_value(doc.doctype, doc.name, "eta_hold_reason", reason, update_modified=False)
 	doc.eta_status = status
+	doc.eta_hold_reason = reason
 	if error is not None:
 		for path in frappe.get_hooks("eta_document_held") or []:
 			frappe.get_attr(path)(doc, error)
+
+
+def clear_hold(doctype: str, name: str) -> None:
+	"""The document is no longer held: clear its status and, where the column exists, its reason."""
+	frappe.db.set_value(doctype, name, "eta_status", "", update_modified=False)
+	if frappe.db.has_column(doctype, "eta_hold_reason"):
+		frappe.db.set_value(doctype, name, "eta_hold_reason", "", update_modified=False)
 
 
 def check_invoice_permission(docname, ptype="read", doctype="Sales Invoice"):

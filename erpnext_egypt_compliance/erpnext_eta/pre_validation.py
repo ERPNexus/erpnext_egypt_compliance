@@ -4,7 +4,13 @@ from pydantic import ValidationError
 from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import get_invoice_asjson
 from frappe.utils import getdate, nowdate
 from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
-from erpnext_egypt_compliance.erpnext_eta.utils import HELD, PENDING, get_company_eta_connector, hold
+from erpnext_egypt_compliance.erpnext_eta.utils import (
+    GIFT_PRICE,
+    HELD,
+    PENDING,
+    get_company_eta_connector,
+    hold,
+)
 
 def validate_eta_before_submit(doc, method=None):
     """
@@ -53,7 +59,7 @@ def validate_eta_before_submit(doc, method=None):
         get_invoice_asjson(doc.name,as_dict=True)
 
     except MissingListPrice as e:
-        hold(doc, HELD, e)  # owner decision #10: the sale goes through, only its ETA document waits
+        hold(doc, HELD, e, reason=GIFT_PRICE)  # owner decision #10: the sale goes through, only its ETA document waits
 
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
@@ -193,7 +199,7 @@ def _validate_ereceipt_before_submit(doc):
     try:
         build_erceipt_json(doc.name, doctype=doc.doctype)
     except MissingListPrice as e:
-        hold(doc, HELD, e)
+        hold(doc, HELD, e, reason=GIFT_PRICE)
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
         frappe.throw(
