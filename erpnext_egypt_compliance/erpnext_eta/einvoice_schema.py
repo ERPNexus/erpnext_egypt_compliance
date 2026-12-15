@@ -474,7 +474,9 @@ def get_issuer():
 class ReceiverNotReady(frappe.ValidationError):
     """The shop's tax data is incomplete; `missing` names what (codes)."""
 
-    missing: list
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.missing = []
 
 
 def receiver_not_ready(code: str, message: str) -> NoReturn:

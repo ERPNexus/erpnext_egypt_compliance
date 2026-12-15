@@ -59,6 +59,8 @@ def validate_eta_before_submit(doc, method=None):
     if connector.signature_start_date and getdate(doc.posting_date) < getdate(connector.signature_start_date):
         return
 
+    # messages already queued stay; a receiver hold drops only what the builder added
+    logged = len(getattr(frappe.local, "message_log", None) or [])
     try:
         get_invoice_asjson(doc.name,as_dict=True)
 
@@ -67,7 +69,7 @@ def validate_eta_before_submit(doc, method=None):
 
     except ReceiverNotReady as e:
         # the shop's tax data is incomplete: the sale goes through, only its ETA document waits
-        frappe.clear_last_message()
+        del frappe.local.message_log[logged:]
         hold(doc, HELD, reason=RECEIVER)
         notify_receiver_held(doc, e.missing)
 

@@ -46,6 +46,7 @@ def test_the_reason_field_is_in_the_fixture_and_its_filter():
         row = next(r for r in json.load(f) if r["name"] == FIELD)
     assert row["options"] == "\ngift_price\nreceiver"
     assert row["read_only"] == 1 and row["no_copy"] == 1
+    assert row["print_hide"] == 1
     custom = next(f for f in hooks.fixtures if isinstance(f, dict) and f.get("dt") == "Custom Field")
     assert FIELD in custom["filters"][0][2]
 
@@ -159,6 +160,35 @@ def test_a_receiver_hold_leaves_no_message(monkeypatch):
     doc = frappe._dict(name="SINV-MSG", doctype="Sales Invoice", posting_date="2026-12-12")
     pre_validation.validate_eta_before_submit(doc)
     assert doc.eta_status == "Held" and frappe.get_message_log() == []
+
+
+def test_a_muted_receiver_hold_keeps_the_earlier_message(monkeypatch):
+    def not_ready(*a, **k):
+        einvoice_schema.receiver_not_ready("governorate", "m")
+
+    _hold_env(monkeypatch, not_ready)
+    frappe.clear_messages()
+    frappe.msgprint("earlier")
+    monkeypatch.setattr(frappe.flags, "mute_messages", True)
+    doc = frappe._dict(name="SINV-MUTE", doctype="Sales Invoice", posting_date="2026-12-12")
+    pre_validation.validate_eta_before_submit(doc)
+    assert doc.eta_status == "Held"
+    assert [m["message"] for m in map(frappe.parse_json, frappe.get_message_log())] == ["earlier"]
+    frappe.clear_messages()
+
+
+def test_a_bare_receiver_error_has_no_missing_codes_and_still_holds(monkeypatch):
+    assert einvoice_schema.ReceiverNotReady("x").missing == []
+
+    def bare(*a, **k):
+        raise einvoice_schema.ReceiverNotReady("x")
+
+    _hold_env(monkeypatch, bare, paths={"eta_receiver_held": ["good"]})
+    calls = []
+    monkeypatch.setattr(frappe, "get_attr", lambda path: lambda doc, missing: calls.append(missing))
+    doc = frappe._dict(name="SINV-BARE", doctype="Sales Invoice", posting_date="2026-12-12")
+    pre_validation.validate_eta_before_submit(doc)
+    assert doc.eta_hold_reason == "receiver" and calls == [[]]
 
 
 def test_receiver_wins_over_a_priceless_gift(monkeypatch):
