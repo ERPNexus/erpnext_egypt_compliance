@@ -20,6 +20,9 @@ doctype_js = {
 # Extension point (the app registers none itself): another app may add
 #   eta_invoice_line = ["its.dotted.path"]
 # called as fn(invoice, item, line) for every invoice line; see erpnext_eta/line_hooks.py.
+#   eta_receiver_held = ["its.dotted.path"]
+# called as fn(doc, missing) when a Sales Invoice's ETA document is held because the customer's
+# tax data is incomplete (missing: the codes of what is missing).
 doc_events = {
     "Company": {
         "validate": "erpnext_egypt_compliance.erpnext_eta.company.validate_eta_activity_code",

@@ -2,7 +2,7 @@ import collections
 import json
 import re
 
-from typing import List, Dict, Optional
+from typing import List, Dict, NoReturn, Optional
 
 import pydantic
 from pydantic import BaseModel, validator, Field, root_validator
@@ -477,7 +477,7 @@ class ReceiverNotReady(frappe.ValidationError):
     missing: list
 
 
-def receiver_not_ready(code: str, message: str):
+def receiver_not_ready(code: str, message: str) -> NoReturn:
     try:
         frappe.throw(message, exc=ReceiverNotReady, title=_("ETA Validation"))
     except ReceiverNotReady as e:

@@ -73,7 +73,9 @@ def hold(doc, status: str, error=None, write: bool = False, reason: str | None =
 	"""Mark the ETA document held or pending (the invoice itself stays submitted). In before_submit
 	the field is saved with the document; `write` stores it on an already submitted one. `reason` says
 	why it is held (GIFT_PRICE or RECEIVER). On a hold with an error, every app's `eta_document_held`
-	hook, fn(doc, error), is told (MODAR alerts the accountant)."""
+	hook, fn(doc, error), is told (MODAR alerts the accountant). A hold with no error (a shop's
+	incomplete tax data) calls no `eta_document_held` listener: the caller tells the apps through
+	`notify_receiver_held`, the `eta_receiver_held` hook."""
 	if write:
 		frappe.db.set_value(doc.doctype, doc.name, "eta_status", status, update_modified=False)
 		if frappe.db.has_column(doc.doctype, "eta_hold_reason"):
@@ -83,6 +85,17 @@ def hold(doc, status: str, error=None, write: bool = False, reason: str | None =
 	if error is not None:
 		for path in frappe.get_hooks("eta_document_held") or []:
 			frappe.get_attr(path)(doc, error)
+
+
+def notify_receiver_held(doc, missing: list[str]) -> None:
+	"""Tell every app's `eta_receiver_held` hook, fn(doc, missing), that the ETA document is held
+	because the shop's tax data is incomplete. A failing handler is logged and never stops the
+	next one or the submit."""
+	for path in frappe.get_hooks("eta_receiver_held") or []:
+		try:
+			frappe.get_attr(path)(doc, missing)
+		except Exception:
+			frappe.log_error(title="eta_receiver_held")
 
 
 def clear_hold(doctype: str, name: str) -> None:

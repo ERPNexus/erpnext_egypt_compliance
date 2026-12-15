@@ -536,5 +536,10 @@ def test_a_priceless_gift_on_submit_ereceipt_holds_and_alerts(monkeypatch):
     monkeypatch.setattr(frappe, "get_attr", lambda p: lambda doc, e: told.append((doc.doctype, e.item_code)))
     ereceipt_schema.submit_ereceipt("SINV-1", "P", "Sales Invoice")
     ereceipt_schema.submit_ereceipt("POS-1", "P", "POS Invoice")
-    assert written == [("Sales Invoice", "eta_status", "Held"), ("POS Invoice", "eta_status", "Held")]
+    assert written == [
+        ("Sales Invoice", "eta_status", "Held"),
+        ("Sales Invoice", "eta_hold_reason", "gift_price"),
+        ("POS Invoice", "eta_status", "Held"),
+        ("POS Invoice", "eta_hold_reason", "gift_price"),
+    ]
     assert told == [("Sales Invoice", "X"), ("POS Invoice", "X")]
