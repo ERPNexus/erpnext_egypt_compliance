@@ -2,9 +2,12 @@ import json
 import os
 
 import frappe
+import pytest
 
 from erpnext_egypt_compliance import hooks
-from erpnext_egypt_compliance.erpnext_eta import utils
+from erpnext_egypt_compliance.erpnext_eta import einvoice_schema, utils
+
+from test_e2e_final_fixes import _customer  # noqa: F401
 
 FIELD = "Sales Invoice-eta_hold_reason"
 
@@ -45,3 +48,50 @@ def test_the_reason_field_is_in_the_fixture_and_its_filter():
     assert row["read_only"] == 1 and row["no_copy"] == 1
     custom = next(f for f in hooks.fixtures if isinstance(f, dict) and f.get("dt") == "Custom Field")
     assert FIELD in custom["filters"][0][2]
+
+
+@pytest.mark.parametrize("fields,total,code", [
+    ({"eta_receiver_type": "B"}, 100, "business_tax_id"),
+    ({"eta_receiver_type": "B", "tax_id": "12345"}, 100, "business_tax_id"),  # compliance rule
+    ({"eta_receiver_type": "P"}, 25000, "person_national_id"),  # compliance rule
+    ({"eta_receiver_type": "P", "tax_id": "123"}, 45000, "person_national_id"),
+    ({"eta_receiver_type": "F"}, 100, "foreign_tax_id"),
+    ({"eta_receiver_type": "F", "tax_id": "X1"}, 100, "foreign_address"),
+])
+def test_each_receiver_rule_names_what_is_missing(monkeypatch, fields, total, code):
+    _customer(monkeypatch, **fields)
+    einvoice_schema.INVOICE_RAW_DATA["grand_total"] = total
+    with pytest.raises(einvoice_schema.ReceiverNotReady) as e:
+        einvoice_schema.validate_receiver_compliance(einvoice_schema.get_receiver())
+    assert e.value.missing == [code]
+
+
+@pytest.mark.parametrize("address,code", [
+    ({"state": None, "city": "C"}, "governorate"),
+    ({"state": "Cairo", "city": None}, "address"),
+])
+def test_an_incomplete_address_is_a_receiver_error(monkeypatch, address, code):
+    _customer(monkeypatch, eta_receiver_type="B", tax_id="123456789", customer_primary_address="ADDR-1")
+    fields = {"country": "Egypt", "address_line1": "S", "building_number": None, **address}
+    real = frappe.get_doc
+
+    def get_doc(doctype, *a, **k):
+        if doctype == "Address":
+            return frappe._dict(fields)
+        return real(doctype, *a, **k)
+
+    monkeypatch.setattr(frappe, "get_doc", get_doc)
+    monkeypatch.setattr(frappe.db, "get_value", lambda *a, **k: "EG")
+    with pytest.raises(einvoice_schema.ReceiverNotReady) as e:
+        einvoice_schema.get_receiver()
+    assert e.value.missing == [code]
+
+
+def test_a_person_under_the_threshold_is_ready(monkeypatch):
+    _customer(monkeypatch, eta_receiver_type="P")
+    einvoice_schema.INVOICE_RAW_DATA["grand_total"] = 24999.99
+    assert einvoice_schema.validate_receiver_compliance(einvoice_schema.get_receiver()) is True
+
+
+def test_a_receiver_error_is_still_a_validation_error():
+    assert issubclass(einvoice_schema.ReceiverNotReady, frappe.ValidationError)

@@ -4,6 +4,7 @@ import re
 
 from typing import List, Dict, Optional
 
+import pydantic
 from pydantic import BaseModel, validator, Field, root_validator
 
 import frappe
@@ -470,10 +471,25 @@ def get_issuer():
     )
 
 
+class ReceiverNotReady(frappe.ValidationError):
+    """The shop's tax data is incomplete; `missing` names what (codes)."""
+
+    missing: list
+
+
+def receiver_not_ready(code: str, message: str):
+    try:
+        frappe.throw(message, exc=ReceiverNotReady, title=_("ETA Validation"))
+    except ReceiverNotReady as e:
+        e.missing = [code]
+        raise
+
+
 def get_receiver():
     """Get the invoice receiver."""
     customer = frappe.get_doc("Customer", INVOICE_RAW_DATA.get("customer")).as_dict()
     customer_type = customer.get("eta_receiver_type") or "P"
+    customer_label = customer.get("customer_name") or customer.get("name")
     # a shop with no Tax ID has tax_id None (not missing): sent as a person with no id (ETA allows it
     # under the threshold checked below)
     customer_id = (customer.get("tax_id") or "").replace("-", "")
@@ -481,19 +497,19 @@ def get_receiver():
     # TODO Investigate a better pydantic way to do this validation
     if customer_type == "B":
         if not customer_id:
-            frappe.throw(
-                _("Customer {0} must have a Tax ID to be used as Business receiver.").format(customer.get("name")),
-                title=_("ETA Validation"),
+            receiver_not_ready(
+                "business_tax_id",
+                _("Customer {0} must have a Tax ID to be used as Business receiver.").format(customer_label),
             )
     if customer_type == "P" and INVOICE_RAW_DATA.get("grand_total") >= 45000 and not re.match(r"^\d{14}$", customer_id):
-            frappe.throw(
-                _("Customer {0} must have a valid Tax ID (14 digits) to be used as Business receiver for invoices with grand total equal or above 45,000 EGP.").format(customer.get("name")),
-                title=_("ETA Validation"),
-            )
+        receiver_not_ready(
+            "person_national_id",
+            _("Customer {0} must have a valid Tax ID (14 digits) to be used as Business receiver for invoices with grand total equal or above 45,000 EGP.").format(customer_label),
+        )
     if customer_type == "F" and not customer_id:
-        frappe.throw(
-            _("Customer {0} must have a Tax ID to be used as Foreign receiver.").format(customer.get("name")),
-            title=_("ETA Validation"),
+        receiver_not_ready(
+            "foreign_tax_id",
+            _("Customer {0} must have a Tax ID to be used as Foreign receiver.").format(customer_label),
         )
 
     # no primary address (a person may have none): ETA's placeholder address, as before
@@ -507,32 +523,42 @@ def get_receiver():
 
     customer_address_name = customer.get("customer_primary_address")
     if customer_type == "F" and not customer_address_name:
-        frappe.throw(
-            _("Customer {0} must have a primary address.").format(customer.get("name")),
-            title=_("ETA Validation"),
+        receiver_not_ready(
+            "foreign_address",
+            _("Customer {0} must have a primary address.").format(customer_label),
         )
 
     if customer_address_name:
         customer_address = frappe.get_doc("Address", customer_address_name)
-        address = ReceiverAddress(
-            country=frappe.db.get_value("Country", customer_address.country, "code"),
-            governate=customer_address.state,
-            regionCity=customer_address.city,
-            street=customer_address.address_line1,
-            buildingNumber=customer_address.building_number or "B0"
-            # postalCode=customer_address.pincode or None,
-            # floor=customer_address.floor or None,
-            # room=customer_address.room or None,
-            # landmark=customer_address.landmark or None,
-            # additionalInformation=customer_address.address_line2 or None,
-        )
+        try:
+            address = ReceiverAddress(
+                country=frappe.db.get_value("Country", customer_address.country, "code"),
+                governate=customer_address.state,
+                regionCity=customer_address.city,
+                street=customer_address.address_line1,
+                buildingNumber=customer_address.building_number or "B0"
+                # postalCode=customer_address.pincode or None,
+                # floor=customer_address.floor or None,
+                # room=customer_address.room or None,
+                # landmark=customer_address.landmark or None,
+                # additionalInformation=customer_address.address_line2 or None,
+            )
+        except pydantic.ValidationError as e:
+            if any(err["loc"] and err["loc"][0] == "governate" for err in e.errors()):
+                receiver_not_ready(
+                    "governorate", _("The address of customer {0} has no governorate").format(customer_label)
+                )
+            receiver_not_ready("address", _("The address of customer {0} is incomplete").format(customer_label))
 
-    eta_receiver = Receiver(
-        type=customer_type,
-        id=customer_id,
-        name=customer.get("customer_name"),
-        address=address,
-    )
+    try:
+        eta_receiver = Receiver(
+            type=customer_type,
+            id=customer_id,
+            name=customer.get("customer_name"),
+            address=address,
+        )
+    except pydantic.ValidationError:
+        receiver_not_ready("name", _("Customer {0} has no name").format(customer_label))
     return eta_receiver
 
 def validate_receiver_compliance(receiver: Receiver):
@@ -540,17 +566,14 @@ def validate_receiver_compliance(receiver: Receiver):
 
     if receiver.type == "B":
         if not receiver.id or not re.fullmatch(r"\d{9}", receiver.id):
-            frappe.throw(
-                _("Business customers must have a valid 9-digit Tax ID"),
-                title=_("ETA Validation")
-            )
+            receiver_not_ready("business_tax_id", _("Business customers must have a valid 9-digit Tax ID"))
 
     elif receiver.type == "P":
         if INVOICE_RAW_DATA.get("grand_total") >= 25000:
             if not receiver.id or not re.fullmatch(r"\d{14}", receiver.id):
-                frappe.throw(
+                receiver_not_ready(
+                    "person_national_id",
                     _("Individuals with invoices ≥ 25,000 EGP must have a valid 14-digit Tax ID"),
-                    title=_("ETA Validation")
                 )
 
     # Foreign ("F") → no strict rule for now
