@@ -1,15 +1,25 @@
 import frappe
 from frappe import _
 from pydantic import ValidationError
-from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import get_invoice_asjson
+from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import ReceiverNotReady, get_invoice_asjson
 from frappe.utils import getdate, nowdate
 from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
-from erpnext_egypt_compliance.erpnext_eta.utils import HELD, PENDING, get_company_eta_connector, hold
+from erpnext_egypt_compliance.erpnext_eta.utils import (
+    GIFT_PRICE,
+    HELD,
+    PENDING,
+    RECEIVER,
+    get_company_eta_connector,
+    hold,
+    notify_receiver_held,
+)
 
 def validate_eta_before_submit(doc, method=None):
     """
     Pre-validate Sales Invoice using the same Pydantic validation that ETA submission uses.
-    This prevents users from submitting invoices with incomplete Master Data.
+    Incomplete issuer or line Master Data stops the submit. A free row with no list price or a shop
+    with incomplete tax data never does: only the ETA document is held (eta_status "Held"), and the
+    apps are told through the `eta_document_held` hook (gift) or the `eta_receiver_held` hook (shop).
     For POS invoices, runs e-receipt validation instead of e-invoice validation.
 
     Detection logic:
@@ -49,11 +59,19 @@ def validate_eta_before_submit(doc, method=None):
     if connector.signature_start_date and getdate(doc.posting_date) < getdate(connector.signature_start_date):
         return
 
+    # messages already queued stay; a receiver hold drops only what the builder added
+    logged = len(getattr(frappe.local, "message_log", None) or [])
     try:
         get_invoice_asjson(doc.name,as_dict=True)
 
     except MissingListPrice as e:
-        hold(doc, HELD, e)  # owner decision #10: the sale goes through, only its ETA document waits
+        hold(doc, HELD, e, reason=GIFT_PRICE)  # owner decision #10: the sale goes through, only its ETA document waits
+
+    except ReceiverNotReady as e:
+        # the shop's tax data is incomplete: the sale goes through, only its ETA document waits
+        del frappe.local.message_log[logged:]
+        hold(doc, HELD, reason=RECEIVER)
+        notify_receiver_held(doc, e.missing)
 
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
@@ -193,7 +211,7 @@ def _validate_ereceipt_before_submit(doc):
     try:
         build_erceipt_json(doc.name, doctype=doc.doctype)
     except MissingListPrice as e:
-        hold(doc, HELD, e)
+        hold(doc, HELD, e, reason=GIFT_PRICE)
     except ValidationError as e:
         error_messages = parse_pydantic_errors(e)
         frappe.throw(

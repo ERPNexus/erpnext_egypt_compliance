@@ -1,6 +1,7 @@
-"""Owner decisions #10 and #11: the Sales Invoice is never blocked. A free row with no list price
-holds only its ETA document (eta_status "Held") and tells the apps (eta_document_held hook); a
-return receipt is tracked as "Pending" until return receipts exist. Held and pending documents
+"""Owner decisions #10 and #11: the Sales Invoice is never blocked for a shop or a free row. A free
+row with no list price holds only its ETA document (eta_status "Held") and tells the apps
+(eta_document_held hook); a shop whose tax data is incomplete holds it too (eta_hold_reason
+"receiver") and tells them through eta_receiver_held; a return receipt is tracked as "Pending" until return receipts exist. Held and pending documents
 are never signed, batched or downloaded."""
 
 import frappe
@@ -9,6 +10,7 @@ import pytest
 import erpnext_egypt_compliance.erpnext_eta.ereceipt_schema as ereceipt_schema
 import erpnext_egypt_compliance.erpnext_eta.eta_signer as eta_signer
 import erpnext_egypt_compliance.erpnext_eta.pre_validation as pre_validation
+from erpnext_egypt_compliance.erpnext_eta.einvoice_schema import ReceiverNotReady
 from erpnext_egypt_compliance.erpnext_eta.line_hooks import MissingListPrice
 from erpnext_egypt_compliance.erpnext_eta.utils import NOT_TO_SEND
 
@@ -19,26 +21,42 @@ def _einvoice_env(monkeypatch, builder):
         pre_validation, "get_company_eta_connector", lambda *a, **k: frappe._dict(signature_start_date=None)
     )
     monkeypatch.setattr(pre_validation, "get_invoice_asjson", builder)
-    held = []
-    monkeypatch.setattr(
-        frappe, "get_hooks", lambda name, *a, **k: ["held"] if name == "eta_document_held" else []
-    )
-    monkeypatch.setattr(frappe, "get_attr", lambda path: lambda doc, error: held.append((doc.name, error.item_code)))
-    return held
+    held, receiver = [], []
+    paths = {"eta_document_held": ["held"], "eta_receiver_held": ["receiver"]}
+    monkeypatch.setattr(frappe, "get_hooks", lambda name, *a, **k: paths.get(name, []))
+    recorders = {
+        "held": lambda doc, error: held.append((doc.name, error.item_code)),
+        "receiver": lambda doc, missing: receiver.append((doc.name, missing)),
+    }
+    monkeypatch.setattr(frappe, "get_attr", lambda path: recorders[path])
+    return held, receiver
 
 
 def test_a_priceless_gift_holds_the_eta_document_and_never_the_invoice(monkeypatch):
     def missing(*a, **k):
         raise MissingListPrice("X", "PL")
 
-    held = _einvoice_env(monkeypatch, missing)
+    held, _receiver = _einvoice_env(monkeypatch, missing)
     doc = frappe._dict(name="SINV-H1", posting_date="2026-12-12")
     pre_validation.validate_eta_before_submit(doc)  # no exception: the sale goes through
     assert doc.eta_status == "Held"
     assert held == [("SINV-H1", "X")]
 
 
-def test_master_data_errors_still_stop_the_submit(monkeypatch):
+def test_receiver_errors_hold_the_eta_document_and_never_the_invoice(monkeypatch):
+    def not_ready(*a, **k):
+        e = ReceiverNotReady("x")
+        e.missing = ["business_tax_id"]
+        raise e
+
+    held, receiver = _einvoice_env(monkeypatch, not_ready)
+    doc = frappe._dict(name="SINV-H2", doctype="Sales Invoice", posting_date="2026-12-12")
+    pre_validation.validate_eta_before_submit(doc)  # no exception: the sale goes through
+    assert (doc.eta_status, doc.eta_hold_reason) == ("Held", "receiver")
+    assert receiver == [("SINV-H2", ["business_tax_id"])] and held == []
+
+
+def test_issuer_errors_still_stop_the_submit(monkeypatch):
     from pydantic import BaseModel
 
     class _M(BaseModel):
@@ -47,11 +65,11 @@ def test_master_data_errors_still_stop_the_submit(monkeypatch):
     _einvoice_env(monkeypatch, lambda *a, **k: _M(x="no"))
     monkeypatch.setattr(pre_validation, "parse_pydantic_errors", lambda e: ["x"])
     with pytest.raises(frappe.ValidationError):
-        pre_validation.validate_eta_before_submit(frappe._dict(name="SINV-H2", posting_date="2026-12-12"))
+        pre_validation.validate_eta_before_submit(frappe._dict(name="SINV-H2b", posting_date="2026-12-12"))
 
 
 def test_a_priced_invoice_is_not_held(monkeypatch):
-    held = _einvoice_env(monkeypatch, lambda *a, **k: {})
+    held, _receiver = _einvoice_env(monkeypatch, lambda *a, **k: {})
     doc = frappe._dict(name="SINV-H3", posting_date="2026-12-12")
     pre_validation.validate_eta_before_submit(doc)
     assert not doc.get("eta_status") and held == []

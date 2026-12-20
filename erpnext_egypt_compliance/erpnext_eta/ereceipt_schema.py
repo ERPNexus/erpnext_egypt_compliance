@@ -21,10 +21,12 @@ from erpnext_egypt_compliance.erpnext_eta.line_hooks import (
     item_list_rate,
 )
 from erpnext_egypt_compliance.erpnext_eta.utils import (
+    GIFT_PRICE,
     HELD,
     PENDING,
     cash_discount,
     check_invoice_permission,
+    clear_hold,
     eta_datetime_issued_format,
     hold,
     get_company_eta_connector,
@@ -457,7 +459,7 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
     try:
         ereceipt = build_erceipt_json(docname, doctype)
         if doc.get("eta_status") == HELD:  # its price came in another way: no longer held
-            frappe.db.set_value(doctype, docname, "eta_status", "", update_modified=False)
+            clear_hold(doctype, docname)
         connector = frappe.get_doc("ETA POS Connector", pos_profile)
         if connector:
             eta_submitter = EReceiptSubmitter(connector)
@@ -466,7 +468,7 @@ def submit_ereceipt(docname, pos_profile, doctype, raise_throw=True) -> None:
         # owner decision #10: the sale stands, only its e-receipt is held. The apps are told once, when
         # it first becomes held: a click or a bulk run on a held receipt alerts nobody again.
         if doc.get("eta_status") != HELD:
-            hold(doc, HELD, e, write=has_status)
+            hold(doc, HELD, e, write=has_status, reason=GIFT_PRICE)
         if raise_throw:
             frappe.msgprint(
                 _("This e-receipt is on hold because the free item {0} has no list price. It can be sent once its price is added").format(
