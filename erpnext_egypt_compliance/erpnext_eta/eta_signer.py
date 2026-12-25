@@ -29,6 +29,7 @@ def get_invoice_names_to_sign(company):
             ["posting_date", ">=", connector.signature_start_date],
             ["eta_signature", "=", ""],
             ["eta_status", "not in", NOT_TO_SEND],  # held (no list price) or a pending return
+            ["is_opening", "!=", "Yes"],  # an opening balance is not a sale
         ],
         order_by="posting_date",
     )

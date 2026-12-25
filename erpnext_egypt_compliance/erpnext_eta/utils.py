@@ -264,6 +264,7 @@ def check_unsigned_invoices_and_notify():
 						["docstatus", "=", 1],  # Submitted
 						["eta_signature", "in", ["", None]],  # No signature
 						["eta_status", "not in", NOT_TO_SEND],  # not held or pending
+						["is_opening", "!=", "Yes"],  # an opening balance is not a sale
 						["modified", "<=", cutoff_time],  # Older than 2 hours
 						["company", "=", company],  # Filter by company
 					],
@@ -338,6 +339,7 @@ def check_not_submitted_invoices_and_notify():
 						["eta_signature", "not in", ["", None]], # Signed
 						["eta_uuid", "in", ["", None]],  # Not submitted to ETA
 						["eta_status", "not in", NOT_TO_SEND],  # not held or pending
+						["is_opening", "!=", "Yes"],  # an opening balance is not a sale
 						["modified", "<=", cutoff_time],  # Older than 2 hours
 						["company", "=", company],  # Filter by company
 					],

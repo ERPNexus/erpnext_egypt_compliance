@@ -54,3 +54,15 @@ def test_connector_runs_validation(monkeypatch):
         pre_validation.validate_eta_before_submit(
             frappe._dict(name="SINV-0002", posting_date="2026-10-13")
         )
+
+
+def test_an_opening_balance_is_not_validated(monkeypatch):
+    """Money owed from before the company started: no item, no tax, nothing for ETA."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("an opening invoice is not a sale")
+
+    monkeypatch.setattr(frappe, "get_value", fail)
+    monkeypatch.setattr(pre_validation, "get_company_eta_connector", fail)
+    pre_validation.validate_eta_before_submit(frappe._dict(name="OB-1", is_opening="Yes"))
+    assert pre_validation.SKIPS_OPENING  # another app asks this before it makes one
