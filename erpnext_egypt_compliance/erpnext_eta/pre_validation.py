@@ -14,6 +14,10 @@ from erpnext_egypt_compliance.erpnext_eta.utils import (
     notify_receiver_held,
 )
 
+# an app that makes opening invoices reads this: an ETA app without it would hold or refuse them
+SKIPS_OPENING = True
+
+
 def validate_eta_before_submit(doc, method=None):
     """
     Pre-validate Sales Invoice using the same Pydantic validation that ETA submission uses.
@@ -25,7 +29,12 @@ def validate_eta_before_submit(doc, method=None):
     Detection logic:
     - POS Invoice doctype → always POS
     - Sales Invoice + pos_profile → POS from POSAwesome
+
+    An opening invoice (is_opening "Yes": money owed from before the company started) is not a sale: it
+    has no item and no tax, and nothing about it goes to ETA.
     """
+    if doc.get("is_opening") == "Yes":
+        return
     is_pos = bool(doc.get("pos_profile"))
     company = frappe.get_value("Sales Invoice", doc.name, "company")
     enable_ereceipt = frappe.get_value("Company", company, "custom_enable_ereceipt")
